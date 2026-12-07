@@ -501,7 +501,7 @@ class Editor(QMainWindow):
     def apply_edit(self,clips,index,head=None):
         self.undo.append(self.snapshot());self.redo.clear();self.restore((list(clips),index,max(0.,min(self.head if head is None else head,sum(c.length for c in clips)))))
     def restore(self,state):
-        self.pause();self.clips,self.index,self.head=state;self.timeline_offsets=[0.]
+        self.pause(capture=False);self.clips,self.index,self.head=state;self.timeline_offsets=[0.]
         for clip in self.clips:self.timeline_offsets.append(self.timeline_offsets[-1]+clip.length)
         self.preview_index=-1;self.pending=None;self.refresh_resolutions(initialize=not self.res_initialized and bool(self.clips));self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
     def do_undo(self):
@@ -583,7 +583,7 @@ class Editor(QMainWindow):
         # Continue polling for the exact cached sample if this was a nearby one.
     def queue_seek(self,t):
         if not self.scrubbing:
-            if self.playing:self.pause()
+            if self.playing:self.pause(capture=False)
             self.first_frame_timer.stop();self.finish_prime();self.still_decoder.clear()
             self.scrubbing=True;self.shown_sample=None
             self.preview.setCurrentWidget(self.still);self.scrub_timer.start()
@@ -717,7 +717,7 @@ class Editor(QMainWindow):
         # Use it only while frames are actively arriving and near the
         # current media clock. Never use interpolation to trigger a cut.
         if self.clock_frame_ms is not None and now-self.clock_frame_at<.12 and abs(self.clock_frame_ms-pos)<250:
-            t=max(t,self.clock_frame_ms/1000)
+            t=max(t,min(self.clock_frame_ms,pos+40)/1000)
         while ended or t>=c.end-.002:
             i=self.preview_index+1
             if i>=len(self.clips):
@@ -736,7 +736,7 @@ class Editor(QMainWindow):
             visual=t
             if status in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia) and now-self.clock_at<.1:
                 visual=max(visual,(self.clock_ms+min(80,(now-self.clock_at)*1000))/1000)
-            self.draw_head(self.offset(self.preview_index)+max(0,min(c.length,visual-c.start)))
+            self.draw_head(max(self.head,self.offset(self.preview_index)+max(0,min(c.length,visual-c.start))))
     def preview_error(self,err,message):
         if err!=QMediaPlayer.Error.NoError:self.pause();self.status.setText('Playback error. Paused FFmpeg preview and export remain available: '+message)
     def toggle(self):
@@ -747,7 +747,7 @@ class Editor(QMainWindow):
         if self.scrub_cache:self.scrub_cache.idle()
         self.preview.setCurrentWidget(self.still if self.safe_preview else self.playback_surface)
         self.seek(start);self.playback_timer.start()
-    def pause(self):
+    def pause(self,capture=True):
         was_playing=self.playing
         if was_playing and self.pending is None and 0<=self.preview_index<len(self.clips):
             c=self.clips[self.preview_index]
@@ -755,9 +755,17 @@ class Editor(QMainWindow):
             if c.start-.05<=pos<=c.end+.05 and self.head<self.duration():
                 self.draw_head(self.offset(self.preview_index)+max(0,min(c.length,pos-c.start)))
         self.playing=False;self.playback_timer.stop();self.eof_pending=False;self.player.pause();self.play.setText('▶ Play')
-        if was_playing:
+        if was_playing and capture:
             i,pos=self.locate(self.head)
-            if i>=0:self.request_still(i,pos)
+            if i>=0:
+                # Preserve the just-presented frame immediately. One
+                # readback at pause is fine; never do it during native play.
+                if not self.safe_preview and self.player.source()==QUrl.fromLocalFile(self.clips[i].path):
+                    frame=self.sink.videoFrame()
+                    if frame.isValid() and (frame.startTime()<0 or abs(frame.startTime()/1000000-pos)<.15):
+                        image=frame.toImage()
+                        if not image.isNull():self.still.set_image(image,self.preview_aspect())
+                self.request_still(i,pos)
     def save_project(self):
         path,_=QFileDialog.getSaveFileName(self,'Save project','cut.dcut','Quick Clip Editor (*.dcut)')
         if path:
