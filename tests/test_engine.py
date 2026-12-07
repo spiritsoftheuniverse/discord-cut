@@ -4,9 +4,26 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, cut_clip, paste_clip, tool
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, cut_clip, paste_clip, tool, source_dimensions, linked_dimensions, resolution_presets
 
 class EngineTests(unittest.TestCase):
+    def test_source_resolutions(self):
+        c=Clip('wide.mp4',10,0,10,True,3440,1440)
+        self.assertEqual(source_dimensions(c),(3440,1440))
+        sizes=dict(resolution_presets(c))
+        self.assertEqual(sizes['Original'],(3440,1440))
+        self.assertEqual(sizes['50%'],(1720,720))
+        self.assertEqual(sizes['720p class'],(1280,536))
+        self.assertEqual(linked_dimensions(1920,'width',16/9),(1920,1080))
+        self.assertEqual(linked_dimensions(720,'height',16/9),(1280,720))
+        self.assertEqual(linked_dimensions(8192,'height',16/9),(8192,4608))
+        p=replace(c,width=1080,height=1920)
+        self.assertEqual(dict(resolution_presets(p))['50%'],(540,960))
+        self.assertEqual(source_dimensions(replace(p,rotation=90)),(1920,1080))
+        self.assertEqual(source_dimensions(replace(c,width=720,height=480,sar='8:9')),(640,480))
+        for _,(w,h) in resolution_presets(c):
+            self.assertEqual(w%2,0);self.assertEqual(h%2,0)
+            self.assertLessEqual(abs(w/h-3440/1440),.01)
     def test_cut(self):
         clip=Clip('a.mp4',10,0,10,True)
         clips,i=split_at([clip],3)
