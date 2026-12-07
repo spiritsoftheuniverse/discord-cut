@@ -55,6 +55,7 @@ class ScrubCache:
         self.target = None
         self.closed = False
         self.proc = None
+        self.epoch = 0
         self.failed = set()
         self.evicted = False
         self.thread = threading.Thread(target=self._run, name='scrub-cache', daemon=True)
@@ -116,6 +117,7 @@ class ScrubCache:
                 if job is None:
                     self.cv.wait()
                     continue
+                epoch = self.epoch
             path, first, count = job
             proc = None
             delivered = 0
@@ -126,11 +128,16 @@ class ScrubCache:
                                         creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
                 with self.cv:
                     self.proc = proc
-                    if self.closed:
+                    if self.closed or self.epoch != epoch or self.target is None:
+                        interrupted = True
                         proc.kill()
                 for data in jpeg_frames(proc.stdout):
                     if delivered >= count:
                         break
+                    with self.cv:
+                        if self.closed or self.epoch != epoch:
+                            interrupted = True
+                            break
                     self._put((path,first+delivered),data)
                     delivered += 1
                     with self.cv:
@@ -150,12 +157,16 @@ class ScrubCache:
                     if proc.stdout:proc.stdout.close()
                 with self.cv:
                     self.proc = None
-                    if not interrupted and delivered < count:
+                    if not interrupted and self.epoch == epoch and delivered < count:
                         self.failed.update((path,j) for j in range(first+delivered,first+count))
 
     def idle(self):
         with self.cv:
             self.target = None
+            self.epoch += 1
+            if self.proc is not None and self.proc.poll() is None:
+                try:self.proc.kill()
+                except OSError:pass
             self.cv.notify()
 
     def close(self):
