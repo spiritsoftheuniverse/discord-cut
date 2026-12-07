@@ -2,6 +2,7 @@ import json
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, tool
 
@@ -15,6 +16,13 @@ class EngineTests(unittest.TestCase):
         a=build_export([Clip('source.mp4',10,2,4,True)],ExportSettings(), 'output.mp4')
         for k,v in [('-c:v','h264_nvenc'),('-rc','cbr'),('-b:v','3500k'),('-maxrate','3500k'),('-minrate','3500k'),('-bufsize','7000k')]:self.assertEqual(a[a.index(k)+1],v)
         self.assertIn('scale=1280:720',a[a.index('-filter_complex')+1])
+    def test_vendor_encoder_args(self):
+        for encoder in ('h264_amf','h264_qsv','h264_nvenc','libx264'):
+            a=build_export([Clip('source.mp4',5,0,2,True)],replace(ExportSettings(),encoder=encoder),'out.mp4')
+            self.assertEqual(a[a.index('-c:v')+1],encoder)
+            self.assertEqual(a[a.index('-b:v')+1],'3500k')
+            self.assertEqual(a[a.index('-maxrate')+1],'3500k')
+            if encoder in ('h264_nvenc','h264_amf'):self.assertEqual(a[a.index('-rc')+1],'cbr')
     def test_gpu_direct(self):
         c=Clip('capture.mp4',10,2,4,True,1920,1080,'h264','yuv420p','1:1')
         s=ExportSettings()
