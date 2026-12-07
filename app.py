@@ -173,7 +173,7 @@ class StillDecoder:
         job=self.running;self.proc=None;self.running=None;p.deleteLater()
         if job==self.wanted:
             self.wanted=None
-            image=QImage.fromData(data,'PNG')
+            image=QImage.fromData(data)
             if code==0 and not image.isNull():self.deliver(image)
             else:self.failed(error.strip() or 'No preview frame returned.')
         if self.wanted is not None:self.start()
@@ -197,6 +197,7 @@ class Editor(QMainWindow):
         else:
             self.player.setVideoOutput(self.video);self.sink=self.video.videoSink()
         self.priming=False;self.prime_timeout=QTimer(self)
+        self.first_frame_timer=QTimer(self);self.first_frame_timer.setSingleShot(True);self.first_frame_timer.timeout.connect(self.prime_preview)
         self.prime_timeout.setSingleShot(True);self.prime_timeout.timeout.connect(self.finish_prime)
         self.sink.videoFrameChanged.connect(self.preview_frame)
         self.still_decoder=StillDecoder(self,self.show_still,self.still_error)
@@ -296,7 +297,7 @@ class Editor(QMainWindow):
         t=self.queued_seek;self.queued_seek=None;self.seek(t)
     def show_still(self,image):
         if self.playing:return
-        self.still.set_image(image)
+        self.first_frame_timer.stop();self.still.set_image(image)
         self.preview.setCurrentWidget(self.still)
         self.finish_prime()
     def still_error(self,message):
@@ -310,7 +311,7 @@ class Editor(QMainWindow):
         if self.playing or not self.clips or self.priming:return
         self.priming=True;self.audio.setMuted(True)
         self.prime_timeout.start(1500)
-        self.player.play()
+        if self.pending is None:self.player.play()
     def finish_prime(self):
         if not self.priming:return
         self.priming=False;self.prime_timeout.stop()
@@ -328,12 +329,16 @@ class Editor(QMainWindow):
         c=self.clips[i]
         self.still_decoder.request(c.path,round(pos*1000),c.duration)
     def seek(self,t):
-        self.finish_prime();self.seek_timer.stop();self.queued_seek=None
+        self.first_frame_timer.stop();self.finish_prime();self.seek_timer.stop();self.queued_seek=None
         self.draw_head(t);i,pos=self.locate(self.head)
         if i<0:
             self.still_decoder.clear();self.still.clear();self.preview.setCurrentWidget(self.still);self.player.stop();self.player.setSource(QUrl());return
-        if not self.playing:self.request_still(i,pos)
+        if not self.playing:
+            if self.player.source()!=QUrl.fromLocalFile(self.clips[i].path):
+                self.still.clear('Loading preview…')
+            self.request_still(i,pos)
         self.load_preview(i,pos)
+        if not self.playing and self.still.image.isNull():self.first_frame_timer.start(500)
     def load_preview(self,i,pos):
         path=self.clips[i].path;url=QUrl.fromLocalFile(path);ms=round(pos*1000);self.preview_index=i
         if self.player.source()!=url:
@@ -346,7 +351,7 @@ class Editor(QMainWindow):
             i,ms=self.pending;self.pending=None
             if i==self.preview_index:
                 self.seeking=True;self.player.setPosition(ms);self.seeking=False
-                if self.playing:self.player.play()
+                if self.playing or self.priming:self.player.play()
         elif status==QMediaPlayer.MediaStatus.EndOfMedia and self.playing:self.next_clip()
     def position_changed(self,ms):
         if self.pending or self.seeking or not self.playing or not 0<=self.preview_index<len(self.clips):return
@@ -363,7 +368,7 @@ class Editor(QMainWindow):
         if self.playing:self.pause();return
         if not self.clips:return
         if self.head>=self.duration()-.001:self.seek(0)
-        self.finish_prime();self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
+        self.first_frame_timer.stop();self.finish_prime();self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
         self.preview.setCurrentWidget(self.still if self.safe_preview else self.video);self.seek(self.head)
     def pause(self):
         was_playing=self.playing;self.playing=False;self.player.pause();self.play.setText('▶ Play')
@@ -443,4 +448,10 @@ class Editor(QMainWindow):
 
 STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QLabel{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QFrame#panel QPushButton#primary{background-color:#4de3b0;color:#092a20;font-size:12pt;font-weight:700;border:1px solid #8bffdb;border-radius:6px;padding:13px} QFrame#panel QPushButton#primary:hover{background-color:#8bffdb;color:#092a20} QFrame#panel QPushButton#primary:pressed{background-color:#31bb90} QFrame#panel QPushButton#primary:disabled{background-color:#374b49;color:#9eafad;border-color:#536b66} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
 if __name__=='__main__':
+    if sys.platform=='win32':
+        # Give the running Python GUI its own taskbar application identity.
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('QuickClipEditor.Desktop')
+        except (AttributeError,OSError):pass
     app=QApplication(sys.argv);app.setApplicationName(APP_NAME);app.setApplicationDisplayName(APP_NAME);app.setWindowIcon(video_icon());app.setStyle('Fusion');app.setStyleSheet(STYLE);window=Editor();window.show();window.add_files(sys.argv[1:]) if len(sys.argv)>1 else None;sys.exit(app.exec())
