@@ -8,7 +8,7 @@ from pathlib import Path
 # Keep video playback independent of FFmpeg export's CUDA context.
 # Qt documents this compatibility switch for broken hardware textures.
 os.environ.setdefault('QT_DISABLE_HW_TEXTURES_CONVERSION','1')
-from PySide6.QtCore import Qt, QUrl, QProcess, QRectF, Signal, QTimer, QPointF
+from PySide6.QtCore import Qt, QUrl, QProcess, QRectF, Signal, QTimer, QPointF, QSettings, QStandardPaths
 from PySide6.QtGui import QColor, QPainter, QPen, QFont, QKeySequence, QShortcut, QImage, QIcon, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QScrollArea, QComboBox, QSpinBox, QDoubleSpinBox, QSlider, QProgressBar,
@@ -188,7 +188,7 @@ class Editor(QMainWindow):
     encoders_ready=Signal(object,object)
     def __init__(self):
         super().__init__(); self.setWindowTitle(APP_NAME);self.setWindowIcon(QApplication.windowIcon()); self.resize(1200,760); self.setAcceptDrops(True)
-        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[];self.clipboard=None; self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
+        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[];self.clipboard=None; self.preferences=QSettings('QuickClipEditor','QuickClipEditor'); self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
         central=QWidget(); central.setObjectName('editorRoot');self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
         bar=QHBoxLayout(); title=QLabel('QUICK CLIP EDITOR');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
         for label,fn in [('Add videos',self.add_dialog),('Open project',self.open_project),('Save project',self.save_project)]:bar.addWidget(self.button(label,fn))
@@ -482,9 +482,19 @@ class Editor(QMainWindow):
             settings=ExportSettings(**data['settings']);settings.validate()
             self.res.setCurrentText('Custom');self.width_box.setValue(settings.width);self.height_box.setValue(settings.height);self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.requested_encoder=settings.encoder;idx=self.encoder.findData(settings.encoder);self.encoder.setCurrentIndex(idx) if idx>=0 else None;self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.seek(0)
         except Exception as e:QMessageBox.warning(self,'Open failed',str(e))
+    def export_suggestion(self):
+        # Persist per Windows user, across source updates and portable launches.
+        remembered=self.preferences.value('export/lastDirectory','',type=str)
+        if remembered and Path(remembered).is_dir():
+            return str(Path(remembered)/'quick-clip.mp4')
+        videos=QStandardPaths.writableLocation(QStandardPaths.StandardLocation.MoviesLocation)
+        return str(Path(videos)/'quick-clip.mp4') if videos and Path(videos).is_dir() else 'quick-clip.mp4'
+    def remember_export_directory(self):
+        self.preferences.setValue('export/lastDirectory',str(self.output.parent))
+        self.preferences.sync()
     def export(self):
         if self.proc or not self.encoder_checked or self.encoder.currentData() is None:return
-        self.pause();path,_=QFileDialog.getSaveFileName(self,'Render MP4','quick-clip.mp4','MP4 (*.mp4)')
+        self.pause();path,_=QFileDialog.getSaveFileName(self,'Render MP4',self.export_suggestion(),'MP4 (*.mp4)')
         if not path:return
         if not path.lower().endswith('.mp4'):path+='.mp4'
         try:
@@ -517,7 +527,7 @@ class Editor(QMainWindow):
         if not self.proc:return
         self.read_log();self.proc.deleteLater();self.proc=None;self.cancel.hide();self.update_info();success=code==0 and status==QProcess.ExitStatus.NormalExit and not self.cancelled
         if success:
-            try:self.temp_output.replace(self.output);self.progress.setValue(1000);self.status.setText(f'Saved {self.output} ({self.output.stat().st_size/1e6:.1f} MB)');return
+            try:self.temp_output.replace(self.output);self.remember_export_directory();self.progress.setValue(1000);self.status.setText(f'Saved {self.output} ({self.output.stat().st_size/1e6:.1f} MB)');return
             except OSError as e:self.log+=f'\nCould not move completed export: {e}';self.status.setText(f'Completed render remains at {self.temp_output}');QMessageBox.warning(self,'Output move failed',self.log);return
         if self.temp_output and self.temp_output.exists():self.temp_output.unlink(missing_ok=True)
         if self.gpu_direct and not self.cancelled:
