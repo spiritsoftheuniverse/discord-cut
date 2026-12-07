@@ -10,3 +10,7 @@ bin/*
 *.avi
 *.dcut
 *.log
+
+build/
+dist/
+*.spec
