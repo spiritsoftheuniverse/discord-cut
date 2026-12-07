@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6 import QtSvg  # ensure SVG icon support in frozen Windows builds
-from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, cut_clip, paste_clip, tool, ENCODERS, detect_encoders, source_dimensions, resolution_presets, linked_dimensions, even_dimension
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, cut_clip, paste_clip, tool, ENCODERS, detect_encoders, source_dimensions, resolution_presets, linked_dimensions, even_dimension, FULL_CROP, cropped_dimensions, validate_crop
 from scrub_cache import ScrubCache
 
 
@@ -124,9 +124,92 @@ class Timeline(QWidget):
 
 
 class PreviewFrame(QWidget):
-    """One retained, aspect-fit preview image; paint does not decode or copy."""
+    """Aspect-fit image with a non-destructive, normalized crop overlay."""
+    crop_changed=Signal(object)
     def __init__(self):
         super().__init__();self.image=QImage();self.aspect=None;self.message='Drop a video to preview'
+        self.crop=FULL_CROP;self.crop_edit=False;self.crop_drag=None
+        self.setMouseTracking(True)
+    def image_rect(self):
+        if self.image.isNull() or self.height()<=0 or self.width()<=0:return QRectF()
+        aspect=self.aspect or self.image.width()/max(1,self.image.height())
+        w=min(float(self.width()),self.height()*aspect);h=w/aspect
+        return QRectF((self.width()-w)/2,(self.height()-h)/2,w,h)
+    def crop_rect(self,target):
+        l,t,r,b=self.crop
+        return QRectF(target.x()+l*target.width(),target.y()+t*target.height(),
+                      (r-l)*target.width(),(b-t)*target.height())
+    def set_crop(self,crop,editing=None):
+        self.crop=tuple(crop)
+        if editing is not None:
+            self.crop_edit=editing;self.crop_drag=None;self.unsetCursor()
+        self.update()
+    def handle_at(self,pos):
+        target=self.image_rect()
+        if target.isEmpty():return ''
+        rect=self.crop_rect(target)
+        x,y=pos.x(),pos.y();margin=12
+        if not rect.adjusted(-margin,-margin,margin,margin).contains(pos):return ''
+        h='l' if abs(x-rect.left())<=margin else 'r' if abs(x-rect.right())<=margin else ''
+        v='t' if abs(y-rect.top())<=margin else 'b' if abs(y-rect.bottom())<=margin else ''
+        return h+v or ('move' if rect.contains(pos) else '')
+    def mousePressEvent(self,e):
+        if self.crop_edit and e.button()==Qt.MouseButton.LeftButton:
+            mode=self.handle_at(e.position())
+            if mode:
+                self.crop_drag=(mode,e.position(),self.crop);e.accept();return
+        super().mousePressEvent(e)
+    def mouseMoveEvent(self,e):
+        if not self.crop_edit:return
+        if self.crop_drag is None:
+            mode=self.handle_at(e.position())
+            cursor={'l':Qt.CursorShape.SizeHorCursor,'r':Qt.CursorShape.SizeHorCursor,
+                    't':Qt.CursorShape.SizeVerCursor,'b':Qt.CursorShape.SizeVerCursor,
+                    'lt':Qt.CursorShape.SizeFDiagCursor,'rb':Qt.CursorShape.SizeFDiagCursor,
+                    'lb':Qt.CursorShape.SizeBDiagCursor,'rt':Qt.CursorShape.SizeBDiagCursor,
+                    'move':Qt.CursorShape.SizeAllCursor}.get(mode,Qt.CursorShape.ArrowCursor)
+            self.setCursor(cursor);return
+        mode,origin,old=self.crop_drag
+        target=self.image_rect()
+        if target.isEmpty():return
+        dx=(e.position().x()-origin.x())/target.width()
+        dy=(e.position().y()-origin.y())/target.height()
+        l,t,r,b=old
+        if mode=='move':
+            dx=max(-l,min(1-r,dx));dy=max(-t,min(1-b,dy))
+            l+=dx;r+=dx;t+=dy;b+=dy
+        else:
+            min_w=min(.25,max(.02,20/target.width()))
+            min_h=min(.25,max(.02,20/target.height()))
+            if 'l' in mode:l=max(0,min(r-min_w,l+dx))
+            if 'r' in mode:r=min(1,max(l+min_w,r+dx))
+            if 't' in mode:t=max(0,min(b-min_h,t+dy))
+            if 'b' in mode:b=min(1,max(t+min_h,b+dy))
+        self.crop=(l,t,r,b);self.update();e.accept()
+    def mouseReleaseEvent(self,e):
+        if self.crop_drag is not None:
+            self.crop_drag=None;self.crop_changed.emit(self.crop);e.accept();return
+        super().mouseReleaseEvent(e)
+    def paint_crop(self,p,target):
+        if not self.crop_edit and self.crop==FULL_CROP:return
+        rect=self.crop_rect(target)
+        # Four translucent strips leave the retained pixels unmodified.
+        shade=QColor(0,0,0,155)
+        for area in (QRectF(target.left(),target.top(),target.width(),rect.top()-target.top()),
+                     QRectF(target.left(),rect.bottom(),target.width(),target.bottom()-rect.bottom()),
+                     QRectF(target.left(),rect.top(),rect.left()-target.left(),rect.height()),
+                     QRectF(rect.right(),rect.top(),target.right()-rect.right(),rect.height())):
+            if not area.isEmpty():p.fillRect(area,shade)
+        p.setPen(QPen(QColor('#4de3b0'),2));p.setBrush(Qt.BrushStyle.NoBrush);p.drawRect(rect)
+        if self.crop_edit:
+            p.setPen(QPen(QColor('#102a25'),1));p.setBrush(QColor('#d7fff1'))
+            for x,y in ((rect.left(),rect.top()),(rect.center().x(),rect.top()),(rect.right(),rect.top()),
+                        (rect.left(),rect.center().y()),(rect.right(),rect.center().y()),
+                        (rect.left(),rect.bottom()),(rect.center().x(),rect.bottom()),(rect.right(),rect.bottom())):
+                p.drawRoundedRect(QRectF(x-5,y-5,10,10),2,2)
+            p.setPen(QColor('#ffffff'))
+            label='Drag edges or corners · drag inside to move'
+            p.drawText(target.adjusted(8,8,-8,-8),Qt.AlignmentFlag.AlignTop|Qt.AlignmentFlag.AlignHCenter,label)
     def set_image(self,image,aspect=None):
         if not image.isNull():self.image=image;self.aspect=aspect;self.message='';self.update()
     def clear(self,message='Drop a video to preview'):
@@ -134,11 +217,10 @@ class PreviewFrame(QWidget):
     def paintEvent(self,event):
         p=QPainter(self);p.fillRect(self.rect(),QColor('#10141a'))
         if not self.image.isNull():
-            aspect=self.aspect or self.image.width()/max(1,self.image.height())
-            w=min(float(self.width()),self.height()*aspect);h=w/aspect
-            target=QRectF((self.width()-w)/2,(self.height()-h)/2,w,h)
+            target=self.image_rect()
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.drawImage(target,self.image)
+            self.paint_crop(p,target)
         elif self.message:
             p.setPen(QColor('#aab8ca'));p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,self.message)
         p.end()
@@ -189,14 +271,14 @@ class Editor(QMainWindow):
     encoders_ready=Signal(object,object)
     def __init__(self):
         super().__init__(); self.setWindowTitle(APP_NAME);self.setWindowIcon(QApplication.windowIcon()); self.resize(1200,760); self.setAcceptDrops(True)
-        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[];self.clipboard=None; self.preferences=QSettings('QuickClipEditor','QuickClipEditor'); self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
+        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[];self.clipboard=None; self.crop=FULL_CROP; self.preferences=QSettings('QuickClipEditor','QuickClipEditor'); self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
         central=QWidget(); central.setObjectName('editorRoot');self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
         bar=QHBoxLayout(); title=QLabel('QUICK CLIP EDITOR');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
         for label,fn in [('Add videos',self.add_dialog),('Open project',self.open_project),('Save project',self.save_project)]:bar.addWidget(self.button(label,fn))
         root.addLayout(bar)
         middle=QHBoxLayout();root.addLayout(middle,1)
         self.preview=QStackedWidget();self.preview.setMinimumSize(400,220);self.preview.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding);middle.addWidget(self.preview,1)
-        self.still=PreviewFrame();self.video=QVideoWidget();self.preview.addWidget(self.still);self.preview.addWidget(self.video)
+        self.still=PreviewFrame();self.still.crop_changed.connect(self.change_crop);self.video=QVideoWidget();self.preview.addWidget(self.still);self.preview.addWidget(self.video)
         self.player=QMediaPlayer(self);self.audio=QAudioOutput(self);self.audio.setVolume(.65);self.player.setAudioOutput(self.audio)
         self.safe_preview=os.environ.get('DISCORD_CUT_SAFE_PREVIEW','0')=='1'
         if self.safe_preview:
@@ -219,6 +301,12 @@ class Editor(QMainWindow):
         self.player.positionChanged.connect(self.position_changed);self.player.mediaStatusChanged.connect(self.media_status);self.player.errorOccurred.connect(self.preview_error)
         sidebar=QFrame();sidebar.setObjectName('panel');sidebar.setFixedWidth(300); side=QVBoxLayout(sidebar);side.setContentsMargins(16,14,16,14);middle.addWidget(sidebar)
         lab=QLabel('EXPORT');lab.setObjectName('section');side.addWidget(lab)
+        crop_row=QHBoxLayout()
+        self.crop_button=self.button('Crop video',self.toggle_crop);self.crop_button.setCheckable(True)
+        self.crop_button.setToolTip('Show draggable crop handles on the video. Original files are unchanged.')
+        self.crop_reset=self.button('Reset crop',self.reset_crop)
+        crop_row.addWidget(self.crop_button,1);crop_row.addWidget(self.crop_reset);side.addLayout(crop_row)
+        self.crop_info=QLabel('Full video');side.addWidget(self.crop_info)
         self.res=QComboBox();side.addWidget(QLabel('Resolution'));side.addWidget(self.res)
         self.res_reference=None;self.res_initialized=False;self.lock_ratio=1280/720;self.changing_dims=False
         dims=QHBoxLayout();self.width_box=self.spin(16,8192,1280,2);self.height_box=self.spin(16,8192,720,2)
@@ -277,23 +365,40 @@ class Editor(QMainWindow):
         b=QSpinBox();b.setRange(lo,hi);b.setSingleStep(step);b.setValue(v);return b
     def field(self,layout,name,w):
         row=QHBoxLayout();row.addWidget(QLabel(name));row.addStretch();row.addWidget(w);layout.addLayout(row)
-    def refresh_resolutions(self,initialize=False):
+    def refresh_resolutions(self,initialize=False,adapt=False):
         # A single canvas for the project, referenced to the first timeline
         # source. Scrubbing never changes export settings.
         clip=self.clips[0] if self.clips else None
-        geometry=source_dimensions(clip)
-        if self.res_reference==geometry and not initialize:return
+        geometry=cropped_dimensions(clip,self.crop)
+        if self.res_reference==geometry and not initialize and not adapt:return
+        previous=self.res_reference
         self.res_reference=geometry
         self.res.blockSignals(True);self.res.clear()
-        for label,size in resolution_presets(clip):
+        for label,size in resolution_presets(clip,self.crop):
             self.res.addItem(f'{size[0]} × {size[1]}  ({label})',size)
         self.res.addItem('Custom',None)
         if initialize:
             self.res_initialized=True
             w,h=geometry;scale=min(1.,720/min(w,h))
             self.set_dimensions(*linked_dimensions(w*scale,'width',w/h),ratio=w/h)
+        elif adapt:
+            w,h=geometry
+            scale=min(self.width_box.value(),self.height_box.value())/min(previous or geometry)
+            self.set_dimensions(*linked_dimensions(w*scale,'width',w/h),ratio=w/h)
         self.sync_resolution_choice()
         self.res.blockSignals(False)
+    def toggle_crop(self):
+        editing=self.crop_button.isChecked()
+        if editing:
+            self.pause();self.seek(self.head)
+            self.preview.setCurrentWidget(self.still)
+        self.still.set_crop(self.crop,editing)
+        self.crop_button.setText('Hide handles' if editing else 'Crop video')
+    def change_crop(self,crop):
+        self.crop=validate_crop(crop);self.still.set_crop(self.crop)
+        self.refresh_resolutions(adapt=True);self.update_info()
+    def reset_crop(self):
+        self.change_crop(FULL_CROP)
     def sync_resolution_choice(self):
         size=(self.width_box.value(),self.height_box.value())
         idx=next((i for i in range(self.res.count()-1) if tuple(self.res.itemData(i))==size),self.res.count()-1)
@@ -325,12 +430,19 @@ class Editor(QMainWindow):
         self.res_initialized=True
         self.set_dimensions(w,h)
     def settings(self):
-        return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),self.encoder.currentData() or 'libx264',self.preset.currentText())
+        return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),self.encoder.currentData() or 'libx264',self.preset.currentText(),self.crop)
     def duration(self):return sum(c.length for c in self.clips)
     def update_info(self,*_):
         self.estimate.setText(f'Estimated output: {estimate_mb(self.clips,self.settings()):.1f} MB\nCBR target + audio; actual size may vary.'); self.render.setEnabled(bool(self.clips) and self.proc is None and self.encoder_checked and self.encoder.currentData() is not None);self.preset.setEnabled(self.encoder.currentData()=='h264_nvenc')
         self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}') if hasattr(self,'clock') else None
         self.update_clipboard_buttons()
+        if hasattr(self,'crop_button'):
+            self.crop_button.setEnabled(bool(self.clips))
+            self.crop_reset.setEnabled(self.crop!=FULL_CROP)
+            if self.crop==FULL_CROP:self.crop_info.setText('Full video')
+            else:
+                w,h=cropped_dimensions(self.clips[0] if self.clips else None,self.crop)
+                self.crop_info.setText(f'Crop: {round(w)} × {round(h)} · applied at export')
     def zoom(self,v):self.timeline.scale=v;self.timeline.resize_timeline();self.timeline.update()
     def dragEnterEvent(self,e):
         if e.mimeData().hasUrls():e.acceptProposedAction()
@@ -466,7 +578,7 @@ class Editor(QMainWindow):
         if self.priming and not self.playing:
             image=frame.toImage()
             if not image.isNull():self.show_still(image)
-        elif self.playing and self.safe_preview:
+        elif self.playing and (self.safe_preview or self.crop!=FULL_CROP or self.crop_button.isChecked()):
             self.still.set_image(frame.toImage(),self.preview_aspect())
     def request_still(self,i,pos):
         self.preview.setCurrentWidget(self.still)
@@ -517,7 +629,7 @@ class Editor(QMainWindow):
         if self.head>=self.duration()-.001:self.seek(0)
         self.end_scrub();self.first_frame_timer.stop();self.finish_prime();self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
         if self.scrub_cache:self.scrub_cache.idle()
-        self.preview.setCurrentWidget(self.still if self.safe_preview else self.video);self.seek(self.head)
+        self.preview.setCurrentWidget(self.still if self.safe_preview or self.crop!=FULL_CROP or self.crop_button.isChecked() else self.video);self.seek(self.head)
     def pause(self):
         was_playing=self.playing;self.playing=False;self.player.pause();self.play.setText('▶ Play')
         if was_playing:
@@ -535,8 +647,8 @@ class Editor(QMainWindow):
             data=json.loads(Path(path).read_text(encoding='utf-8'));clips=[]
             for item in data['clips']:
                 c=probe(item['path']);clips.append(c.trim(float(item['start']),min(float(item['end']),c.duration)))
-            settings=ExportSettings(**data['settings']);settings.validate()
-            self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.requested_encoder=settings.encoder;idx=self.encoder.findData(settings.encoder);self.encoder.setCurrentIndex(idx) if idx>=0 else None;self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.set_dimensions(settings.width,settings.height,ratio=settings.width/settings.height);self.seek(0)
+            settings=ExportSettings(**data['settings']);settings.validate();self.crop=tuple(settings.crop);self.still.set_crop(self.crop)
+            self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.requested_encoder=settings.encoder;idx=self.encoder.findData(settings.encoder);self.encoder.setCurrentIndex(idx) if idx>=0 else None;self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.refresh_resolutions();self.set_dimensions(settings.width,settings.height,ratio=settings.width/settings.height);self.seek(0)
         except Exception as e:QMessageBox.warning(self,'Open failed',str(e))
     def export_suggestion(self):
         # Persist per Windows user, across source updates and portable launches.
