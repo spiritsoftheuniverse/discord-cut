@@ -7,8 +7,8 @@ from pathlib import Path
 # Keep video playback independent of FFmpeg export's CUDA context.
 # Qt documents this compatibility switch for broken hardware textures.
 os.environ.setdefault('QT_DISABLE_HW_TEXTURES_CONVERSION','1')
-from PySide6.QtCore import Qt, QUrl, QProcess, QRectF, Signal, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen, QFont, QKeySequence, QShortcut, QImage
+from PySide6.QtCore import Qt, QUrl, QProcess, QRectF, Signal, QTimer, QPointF
+from PySide6.QtGui import QColor, QPainter, QPen, QFont, QKeySequence, QShortcut, QImage, QIcon, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QScrollArea, QComboBox, QSpinBox, QDoubleSpinBox, QSlider, QProgressBar,
     QFrame, QSizePolicy, QStackedWidget)
@@ -16,6 +16,26 @@ from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, tool
 
+
+APP_NAME = 'Quick Clip Editor'
+
+def video_icon():
+    # Scalable film/play icon with no external asset dependency.
+    icon=QIcon()
+    for size in (16,24,32,48,64,128,256):
+        pix=QPixmap(size,size);pix.fill(Qt.GlobalColor.transparent)
+        p=QPainter(pix);p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.scale(size/64,size/64)
+        p.setPen(Qt.PenStyle.NoPen);p.setBrush(QColor('#16b9df'))
+        p.drawRoundedRect(QRectF(3,3,58,58),13,13)
+        p.setBrush(QColor('#102b42'));p.drawRoundedRect(QRectF(10,15,44,34),5,5)
+        p.setBrush(QColor('#effcff'))
+        p.drawPolygon(QPolygonF([QPointF(27,22),QPointF(27,42),QPointF(43,32)]))
+        for x in (15,25,35,45):
+            p.drawRoundedRect(QRectF(x,18,4,3),1,1)
+            p.drawRoundedRect(QRectF(x,43,4,3),1,1)
+        p.end();icon.addPixmap(pix)
+    return icon
 
 def timecode(t):
     t=max(0,t); return f'{int(t//60):02d}:{t%60:06.3f}'
@@ -146,14 +166,14 @@ class StillDecoder:
         p.start(exe,['-hide_banner','-nostdin','-loglevel','error','-ss',f'{t:.6f}','-i',path,
                      '-map','0:v:0','-an','-sn','-frames:v','1','-vf',
                      'scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2',
-                     '-threads','1','-c:v','mjpeg','-q:v','3','-f','image2pipe','pipe:1'])
+                     '-threads','1','-c:v','png','-pix_fmt','rgb24','-f','image2pipe','pipe:1'])
     def done(self,p,code):
         if p is not self.proc:return
         data=bytes(p.readAllStandardOutput());error=bytes(p.readAllStandardError()).decode('utf-8','replace')
         job=self.running;self.proc=None;self.running=None;p.deleteLater()
         if job==self.wanted:
             self.wanted=None
-            image=QImage.fromData(data)
+            image=QImage.fromData(data,'PNG')
             if code==0 and not image.isNull():self.deliver(image)
             else:self.failed(error.strip() or 'No preview frame returned.')
         if self.wanted is not None:self.start()
@@ -161,10 +181,10 @@ class StillDecoder:
 
 class Editor(QMainWindow):
     def __init__(self):
-        super().__init__(); self.setWindowTitle('Discord Cut'); self.resize(1200,760); self.setAcceptDrops(True)
+        super().__init__(); self.setWindowTitle(APP_NAME);self.setWindowIcon(QApplication.windowIcon()); self.resize(1200,760); self.setAcceptDrops(True)
         self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[]; self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
         central=QWidget(); central.setObjectName('editorRoot');self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
-        bar=QHBoxLayout(); title=QLabel('DISCORD CUT');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
+        bar=QHBoxLayout(); title=QLabel('QUICK CLIP EDITOR');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
         for label,fn in [('Add videos',self.add_dialog),('Open project',self.open_project),('Save project',self.save_project)]:bar.addWidget(self.button(label,fn))
         root.addLayout(bar)
         middle=QHBoxLayout();root.addLayout(middle,1)
@@ -174,9 +194,12 @@ class Editor(QMainWindow):
         self.safe_preview=os.environ.get('DISCORD_CUT_SAFE_PREVIEW','0')=='1'
         if self.safe_preview:
             self.sink=QVideoSink(self);self.player.setVideoSink(self.sink)
-            self.sink.videoFrameChanged.connect(self.software_frame)
-        else:self.player.setVideoOutput(self.video)
-        self.still_decoder=StillDecoder(self,self.still.set_image,self.still_error)
+        else:
+            self.player.setVideoOutput(self.video);self.sink=self.video.videoSink()
+        self.priming=False;self.prime_timeout=QTimer(self)
+        self.prime_timeout.setSingleShot(True);self.prime_timeout.timeout.connect(self.finish_prime)
+        self.sink.videoFrameChanged.connect(self.preview_frame)
+        self.still_decoder=StillDecoder(self,self.show_still,self.still_error)
         self.preview.setCurrentWidget(self.still)
         # Still decoder only handles paused scrubbing. Playback continues
         # through Qt's video surface unless explicit safe mode is selected.
@@ -271,16 +294,41 @@ class Editor(QMainWindow):
     def flush_seek(self):
         if self.queued_seek is None:return
         t=self.queued_seek;self.queued_seek=None;self.seek(t)
+    def show_still(self,image):
+        if self.playing:return
+        self.still.set_image(image)
+        self.preview.setCurrentWidget(self.still)
+        self.finish_prime()
     def still_error(self,message):
-        if not self.playing:self.status.setText('Still preview: '+message[:250])
-    def software_frame(self,frame):
-        if self.playing and frame.isValid():self.still.set_image(frame.toImage())
+        if not self.playing:
+            print('Quick Clip Editor still preview:',message,file=sys.stderr)
+            self.status.setText('Still preview: '+message[:250])
+            self.prime_preview()
+    def prime_preview(self):
+        # On a failed still extraction, request one muted decoded frame
+        # from Qt. Never advance the timeline playhead in this state.
+        if self.playing or not self.clips or self.priming:return
+        self.priming=True;self.audio.setMuted(True)
+        self.prime_timeout.start(1500)
+        self.player.play()
+    def finish_prime(self):
+        if not self.priming:return
+        self.priming=False;self.prime_timeout.stop()
+        if not self.playing:self.player.pause()
+        self.audio.setMuted(False)
+    def preview_frame(self,frame):
+        if not frame.isValid():return
+        if self.priming and not self.playing:
+            image=frame.toImage()
+            if not image.isNull():self.show_still(image)
+        elif self.playing and self.safe_preview:
+            self.still.set_image(frame.toImage())
     def request_still(self,i,pos):
         self.preview.setCurrentWidget(self.still)
         c=self.clips[i]
         self.still_decoder.request(c.path,round(pos*1000),c.duration)
     def seek(self,t):
-        self.seek_timer.stop();self.queued_seek=None
+        self.finish_prime();self.seek_timer.stop();self.queued_seek=None
         self.draw_head(t);i,pos=self.locate(self.head)
         if i<0:
             self.still_decoder.clear();self.still.clear();self.preview.setCurrentWidget(self.still);self.player.stop();self.player.setSource(QUrl());return
@@ -315,7 +363,7 @@ class Editor(QMainWindow):
         if self.playing:self.pause();return
         if not self.clips:return
         if self.head>=self.duration()-.001:self.seek(0)
-        self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
+        self.finish_prime();self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
         self.preview.setCurrentWidget(self.still if self.safe_preview else self.video);self.seek(self.head)
     def pause(self):
         was_playing=self.playing;self.playing=False;self.player.pause();self.play.setText('▶ Play')
@@ -323,12 +371,12 @@ class Editor(QMainWindow):
             i,pos=self.locate(self.head)
             if i>=0:self.request_still(i,pos)
     def save_project(self):
-        path,_=QFileDialog.getSaveFileName(self,'Save project','cut.dcut','Discord Cut (*.dcut)')
+        path,_=QFileDialog.getSaveFileName(self,'Save project','cut.dcut','Quick Clip Editor (*.dcut)')
         if path:
             try:Path(path).write_text(json.dumps({'clips':[asdict(c) for c in self.clips],'settings':asdict(self.settings())},indent=2),encoding='utf-8');self.status.setText('Project saved.')
             except Exception as e:QMessageBox.warning(self,'Save failed',str(e))
     def open_project(self):
-        path,_=QFileDialog.getOpenFileName(self,'Open project','','Discord Cut (*.dcut)')
+        path,_=QFileDialog.getOpenFileName(self,'Open project','','Quick Clip Editor (*.dcut)')
         if not path:return
         try:
             data=json.loads(Path(path).read_text(encoding='utf-8'));clips=[]
@@ -339,7 +387,7 @@ class Editor(QMainWindow):
         except Exception as e:QMessageBox.warning(self,'Open failed',str(e))
     def export(self):
         if self.proc:return
-        self.pause();path,_=QFileDialog.getSaveFileName(self,'Render MP4','discord-cut.mp4','MP4 (*.mp4)')
+        self.pause();path,_=QFileDialog.getSaveFileName(self,'Render MP4','quick-clip.mp4','MP4 (*.mp4)')
         if not path:return
         if not path.lower().endswith('.mp4'):path+='.mp4'
         try:
@@ -393,6 +441,6 @@ class Editor(QMainWindow):
         e.accept()
 
 
-STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QWidget{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QPushButton#primary{background:#63d7ad;color:#112a25;font-weight:bold;border:0;padding:12px} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
+STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QLabel{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QFrame#panel QPushButton#primary{background-color:#4de3b0;color:#092a20;font-size:12pt;font-weight:700;border:1px solid #8bffdb;border-radius:6px;padding:13px} QFrame#panel QPushButton#primary:hover{background-color:#8bffdb;color:#092a20} QFrame#panel QPushButton#primary:pressed{background-color:#31bb90} QFrame#panel QPushButton#primary:disabled{background-color:#374b49;color:#9eafad;border-color:#536b66} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
 if __name__=='__main__':
-    app=QApplication(sys.argv);app.setStyle('Fusion');app.setStyleSheet(STYLE);window=Editor();window.show();window.add_files(sys.argv[1:]) if len(sys.argv)>1 else None;sys.exit(app.exec())
+    app=QApplication(sys.argv);app.setApplicationName(APP_NAME);app.setApplicationDisplayName(APP_NAME);app.setWindowIcon(video_icon());app.setStyle('Fusion');app.setStyleSheet(STYLE);window=Editor();window.show();window.add_files(sys.argv[1:]) if len(sys.argv)>1 else None;sys.exit(app.exec())
