@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QFrame, QSizePolicy, QStackedWidget)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
-from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, tool, ENCODERS, detect_encoders
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, cut_clip, paste_clip, tool, ENCODERS, detect_encoders
 from scrub_cache import ScrubCache
 
 
@@ -188,7 +188,7 @@ class Editor(QMainWindow):
     encoders_ready=Signal(object,object)
     def __init__(self):
         super().__init__(); self.setWindowTitle(APP_NAME);self.setWindowIcon(QApplication.windowIcon()); self.resize(1200,760); self.setAcceptDrops(True)
-        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[]; self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
+        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[];self.clipboard=None; self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
         central=QWidget(); central.setObjectName('editorRoot');self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
         bar=QHBoxLayout(); title=QLabel('QUICK CLIP EDITOR');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
         for label,fn in [('Add videos',self.add_dialog),('Open project',self.open_project),('Save project',self.save_project)]:bar.addWidget(self.button(label,fn))
@@ -237,9 +237,9 @@ class Editor(QMainWindow):
         transport=QHBoxLayout();self.play=self.button('▶ Play',self.toggle);transport.addWidget(self.play);self.clock=QLabel('00:00.000 / 00:00.000');transport.addWidget(self.clock);transport.addStretch();transport.addWidget(QLabel('Zoom'));zoom=QSlider(Qt.Orientation.Horizontal);zoom.setRange(15,240);zoom.setValue(90);zoom.setFixedWidth(125);transport.addWidget(zoom);root.addLayout(transport)
         self.timeline=Timeline();self.timeline.seek.connect(self.queue_seek);self.timeline.seek_finished.connect(self.seek);self.timeline.selected.connect(self.select);self.timeline.edit.connect(self.apply_edit);self.timeline.files.connect(self.add_files);zoom.valueChanged.connect(self.zoom)
         scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(self.timeline);scroll.setFixedHeight(135);root.addWidget(scroll);self.scroll=scroll
-        edit=QHBoxLayout();edit.addWidget(self.button('Slice [S]',self.slice));edit.addWidget(self.button('Delete clip',self.delete));edit.addWidget(self.button('Undo',self.do_undo));edit.addWidget(self.button('Redo',self.do_redo));edit.addStretch();self.info=QLabel('Drag edges to trim • drag clip body to reorder');edit.addWidget(self.info);root.addLayout(edit)
+        edit=QHBoxLayout();edit.addWidget(self.button('Slice [S]',self.slice));self.cut_button=self.button('Cut [Ctrl+X]',self.cut);self.cut_button.setToolTip('Remove the selected clip and save it for insertion elsewhere.');edit.addWidget(self.cut_button);self.paste_button=self.button('Paste [Ctrl+V]',self.paste);self.paste_button.setToolTip('Insert the cut clip at the playhead, splitting the destination if needed.');edit.addWidget(self.paste_button);edit.addWidget(self.button('Delete clip',self.delete));edit.addWidget(self.button('Undo',self.do_undo));edit.addWidget(self.button('Redo',self.do_redo));edit.addStretch();self.info=QLabel('Drag edges to trim • drag clip body to reorder');edit.addWidget(self.info);root.addLayout(edit)
         self.status=QLabel('Drop a video or click Add videos.');self.status.setWordWrap(True);root.addWidget(self.status)
-        for key,fn in [('S',self.slice),('Delete',self.delete),('Space',self.toggle),('Ctrl+Z',self.do_undo),('Ctrl+Y',self.do_redo),('Ctrl+O',self.add_dialog)]:
+        for key,fn in [('S',self.slice),('Ctrl+X',self.cut),('Ctrl+V',self.paste),('Delete',self.delete),('Space',self.toggle),('Ctrl+Z',self.do_undo),('Ctrl+Y',self.do_redo),('Ctrl+O',self.add_dialog)]:
             shortcut=QShortcut(QKeySequence(key),self);shortcut.activated.connect(fn)
         self.update_info()
         self.encoders_ready.connect(self.apply_encoders)
@@ -274,6 +274,7 @@ class Editor(QMainWindow):
     def update_info(self,*_):
         self.estimate.setText(f'Estimated output: {estimate_mb(self.clips,self.settings()):.1f} MB\nCBR target + audio; actual size may vary.'); self.render.setEnabled(bool(self.clips) and self.proc is None and self.encoder_checked and self.encoder.currentData() is not None);self.preset.setEnabled(self.encoder.currentData()=='h264_nvenc')
         self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}') if hasattr(self,'clock') else None
+        self.update_clipboard_buttons()
     def zoom(self,v):self.timeline.scale=v;self.timeline.resize_timeline();self.timeline.update()
     def dragEnterEvent(self,e):
         if e.mimeData().hasUrls():e.acceptProposedAction()
@@ -288,17 +289,38 @@ class Editor(QMainWindow):
         if new:self.apply_edit(self.clips+new,len(self.clips));self.status.setText(f'Added {len(new)} clip(s).')
         if errors:QMessageBox.warning(self,'Some files could not be opened','\n'.join(errors))
     def snapshot(self):return (list(self.clips),self.index,self.head)
-    def apply_edit(self,clips,index):
-        self.undo.append(self.snapshot());self.redo.clear();self.restore((list(clips),index,min(self.head,sum(c.length for c in clips))))
+    def apply_edit(self,clips,index,head=None):
+        self.undo.append(self.snapshot());self.redo.clear();self.restore((list(clips),index,max(0.,min(self.head if head is None else head,sum(c.length for c in clips)))))
     def restore(self,state):
         self.pause();self.clips,self.index,self.head=state; self.preview_index=-1;self.pending=None;self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
     def do_undo(self):
         if self.undo:self.redo.append(self.snapshot());self.restore(self.undo.pop())
     def do_redo(self):
         if self.redo:self.undo.append(self.snapshot());self.restore(self.redo.pop())
-    def select(self,i):self.index=i;self.timeline.index=i;self.timeline.update()
+    def select(self,i):self.index=i;self.timeline.index=i;self.timeline.update();self.update_clipboard_buttons()
     def slice(self):
         try:clips,i=split_at(self.clips,self.head);self.apply_edit(clips,i);self.status.setText('Split at '+timecode(self.head))
+        except ValueError as e:self.status.setText(str(e))
+    def update_clipboard_buttons(self):
+        if hasattr(self,'cut_button'):
+            self.cut_button.setEnabled(0<=self.index<len(self.clips))
+            self.paste_button.setEnabled(self.clipboard is not None)
+    def cut(self):
+        if not 0<=self.index<len(self.clips):
+            self.status.setText('Select a clip to cut.');return
+        try:
+            clips,item,index,head=cut_clip(self.clips,self.index,self.head)
+            self.clipboard=item
+            self.apply_edit(clips,index,head)
+            self.status.setText(f'Cut {item.name} ({timecode(item.length)}). Position the playhead and paste.')
+        except ValueError as e:self.status.setText(str(e))
+    def paste(self):
+        if self.clipboard is None:
+            self.status.setText('Cut a clip first.');return
+        try:
+            clips,index,head=paste_clip(self.clips,self.clipboard,self.head)
+            self.apply_edit(clips,index,head)
+            self.status.setText(f'Inserted {self.clipboard.name} at {timecode(head)}.')
         except ValueError as e:self.status.setText(str(e))
     def delete(self):
         if 0<=self.index<len(self.clips):
