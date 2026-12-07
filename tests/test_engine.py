@@ -4,9 +4,39 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, cut_clip, paste_clip, tool, source_dimensions, linked_dimensions, resolution_presets
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, cut_clip, paste_clip, tool, source_dimensions, linked_dimensions, resolution_presets, crop_pixels, cropped_dimensions, FULL_CROP
 
 class EngineTests(unittest.TestCase):
+    def test_crop_geometry_and_export(self):
+        c=Clip('wide.mp4',10,0,10,True,3440,1440,'h264','yuv420p','1:1')
+        crop=(.25,.125,.75,.875)
+        self.assertEqual(crop_pixels(c,crop),(860,180,1720,1080))
+        self.assertEqual(cropped_dimensions(c,crop),(1720,1080))
+        self.assertEqual(dict(resolution_presets(c,crop))['Crop size'],(1720,1080))
+        self.assertEqual(dict(resolution_presets(c,crop))['50%'],(860,540))
+        self.assertEqual(cropped_dimensions(c,FULL_CROP),(3440,1440))
+        self.assertEqual(crop_pixels(replace(c,width=1080,height=1920,rotation=90),crop),(480,136,960,808))
+        settings=replace(ExportSettings(),width=860,height=540,crop=crop)
+        self.assertFalse(direct_gpu_eligible([c],settings))
+        args=build_export([c],settings,'output.mp4',direct_gpu=True)
+        self.assertIn('crop=1720:1080:860:180:exact=1,scale=860:540',args[args.index('-filter_complex')+1])
+        self.assertNotIn('-hwaccel',args)
+        with self.assertRaises(ValueError):replace(settings,crop=(.8,0,.2,1)).validate()
+    def test_real_crop_export(self):
+        with tempfile.TemporaryDirectory() as root:
+            source=Path(root)/'source.mp4';out=Path(root)/'out.mp4'
+            ff=tool('ffmpeg')
+            subprocess.run([ff,'-v','error','-y','-f','lavfi','-i',
+                'color=red:size=320x180:rate=30:duration=1',
+                '-vf','drawbox=x=160:y=0:w=160:h=180:color=blue:t=fill',
+                '-c:v','libx264',str(source)],check=True)
+            clip=probe(str(source))
+            settings=ExportSettings(160,180,30,500,96,'libx264',crop=(.5,0,1,1))
+            p=subprocess.run([ff,*build_export([clip],settings,str(out))],capture_output=True,text=True)
+            self.assertEqual(p.returncode,0,p.stderr)
+            self.assertEqual((probe(str(out)).width,probe(str(out)).height),(160,180))
+            pixel=subprocess.check_output([ff,'-v','error','-i',str(out),'-frames:v','1','-vf','scale=2:2','-pix_fmt','rgb24','-f','rawvideo','-'])
+            self.assertGreater(pixel[2],200);self.assertLess(pixel[0],40)
     def test_source_resolutions(self):
         c=Clip('wide.mp4',10,0,10,True,3440,1440)
         self.assertEqual(source_dimensions(c),(3440,1440))
