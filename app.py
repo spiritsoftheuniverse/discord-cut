@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, tool
+from scrub_cache import ScrubCache
 
 
 APP_NAME = 'Quick Clip Editor'
@@ -43,6 +44,7 @@ def timecode(t):
 
 class Timeline(QWidget):
     seek = Signal(float)
+    seek_finished = Signal(float)
     selected = Signal(int)
     edit = Signal(object, int)
     files = Signal(list)
@@ -99,14 +101,15 @@ class Timeline(QWidget):
     def mouseReleaseEvent(self,e):
         if not self.drag:return
         d=self.drag;self.drag=None;self.update()
-        if d[0]=='seek':return
+        if d[0]=='seek':self.seek_finished.emit(self.position(e.position().x()));return
         mode,i,origin,x,c=d
-        if abs(x-origin)<5:return
+        if abs(x-origin)<5:self.seek_finished.emit(self.position(origin));return
         out=list(self.clips)
         if mode=='move':
             insert=sum(1 for j,_,a,w in self.spans() if j!=i and x>a+w/2)
             item=out.pop(i);out.insert(insert,item)
             if insert!=i:self.edit.emit(out,insert)
+            else:self.seek_finished.emit(self.playhead)
         else:
             delta=(x-origin)/self.scale
             if mode=='left':out[i]=c.trim(max(0,min(c.end-.025,c.start+delta)),c.end)
@@ -204,7 +207,10 @@ class Editor(QMainWindow):
         self.preview.setCurrentWidget(self.still)
         # Still decoder only handles paused scrubbing. Playback continues
         # through Qt's video surface unless explicit safe mode is selected.
-        self.seek_timer=QTimer(self);self.seek_timer.setSingleShot(True);self.seek_timer.setInterval(33)
+        self.scrub_cache=None;self.scrubbing=False;self.scrub_target=None;self.shown_sample=None
+        self.scrub_timer=QTimer(self);self.scrub_timer.setInterval(16)
+        self.scrub_timer.timeout.connect(self.paint_scrub)
+        self.seek_timer=QTimer(self);self.seek_timer.setSingleShot(True);self.seek_timer.setInterval(16)
         self.seek_timer.timeout.connect(self.flush_seek);self.queued_seek=None
         self.player.positionChanged.connect(self.position_changed);self.player.mediaStatusChanged.connect(self.media_status);self.player.errorOccurred.connect(self.preview_error)
         sidebar=QFrame();sidebar.setObjectName('panel');sidebar.setFixedWidth(300); side=QVBoxLayout(sidebar);side.setContentsMargins(16,14,16,14);middle.addWidget(sidebar)
@@ -224,7 +230,7 @@ class Editor(QMainWindow):
         for w in [self.width_box,self.height_box,self.bitrate,self.audio_rate]:w.valueChanged.connect(self.update_info)
         for w in [self.fps,self.encoder,self.preset]:w.currentTextChanged.connect(self.update_info)
         transport=QHBoxLayout();self.play=self.button('▶ Play',self.toggle);transport.addWidget(self.play);self.clock=QLabel('00:00.000 / 00:00.000');transport.addWidget(self.clock);transport.addStretch();transport.addWidget(QLabel('Zoom'));zoom=QSlider(Qt.Orientation.Horizontal);zoom.setRange(15,240);zoom.setValue(90);zoom.setFixedWidth(125);transport.addWidget(zoom);root.addLayout(transport)
-        self.timeline=Timeline();self.timeline.seek.connect(self.queue_seek);self.timeline.selected.connect(self.select);self.timeline.edit.connect(self.apply_edit);self.timeline.files.connect(self.add_files);zoom.valueChanged.connect(self.zoom)
+        self.timeline=Timeline();self.timeline.seek.connect(self.queue_seek);self.timeline.seek_finished.connect(self.seek);self.timeline.selected.connect(self.select);self.timeline.edit.connect(self.apply_edit);self.timeline.files.connect(self.add_files);zoom.valueChanged.connect(self.zoom)
         scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(self.timeline);scroll.setFixedHeight(135);root.addWidget(scroll);self.scroll=scroll
         edit=QHBoxLayout();edit.addWidget(self.button('Slice [S]',self.slice));edit.addWidget(self.button('Delete clip',self.delete));edit.addWidget(self.button('Undo',self.do_undo));edit.addWidget(self.button('Redo',self.do_redo));edit.addStretch();self.info=QLabel('Drag edges to trim • drag clip body to reorder');edit.addWidget(self.info);root.addLayout(edit)
         self.status=QLabel('Drop a video or click Add videos.');self.status.setWordWrap(True);root.addWidget(self.status)
@@ -287,28 +293,55 @@ class Editor(QMainWindow):
         self.head=max(0,min(t,self.duration()));self.timeline.playhead=self.head
         new=int(12+self.head*self.timeline.scale)
         self.timeline.update(old-6,20,13,93);self.timeline.update(new-6,20,13,93);self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}')
+    def warm_scrub(self,i,pos):
+        c=self.clips[i]
+        if self.scrub_cache is None:
+            try:self.scrub_cache=ScrubCache(tool('ffmpeg'))
+            except Exception:return
+        sample=self.scrub_cache.request(c.path,pos,c.duration)
+        self.scrub_target=(c.path,sample)
+    def paint_scrub(self):
+        if self.playing or self.scrub_target is None or self.scrub_cache is None:return
+        path,sample=self.scrub_target
+        result=self.scrub_cache.get(path,sample,radius=3)
+        if result is None:return
+        index,data=result
+        if self.shown_sample==(path,index):return
+        image=QImage.fromData(data)
+        if image.isNull():return
+        self.shown_sample=(path,index)
+        self.still.set_image(image);self.preview.setCurrentWidget(self.still)
+        # Continue polling for the exact cached sample if this was a nearby one.
     def queue_seek(self,t):
-        # Immediately update the playhead; decode only the most recent target.
-        if self.playing:self.pause()
+        if not self.scrubbing:
+            if self.playing:self.pause()
+            self.first_frame_timer.stop();self.finish_prime();self.still_decoder.clear()
+            self.scrubbing=True;self.shown_sample=None
+            self.preview.setCurrentWidget(self.still);self.scrub_timer.start()
         self.draw_head(t);self.queued_seek=self.head
         if not self.seek_timer.isActive():self.seek_timer.start()
     def flush_seek(self):
         if self.queued_seek is None:return
-        t=self.queued_seek;self.queued_seek=None;self.seek(t)
+        t=self.queued_seek;self.queued_seek=None
+        i,pos=self.locate(t)
+        if i>=0:self.warm_scrub(i,pos);self.paint_scrub()
+    def end_scrub(self):
+        self.scrubbing=False;self.scrub_timer.stop()
+        self.scrub_target=None;self.shown_sample=None
     def show_still(self,image):
-        if self.playing:return
+        if self.playing or self.scrubbing:return
         self.first_frame_timer.stop();self.still.set_image(image)
         self.preview.setCurrentWidget(self.still)
         self.finish_prime()
     def still_error(self,message):
-        if not self.playing:
+        if not self.playing and not self.scrubbing:
             print('Quick Clip Editor still preview:',message,file=sys.stderr)
             self.status.setText('Still preview: '+message[:250])
             self.prime_preview()
     def prime_preview(self):
         # On a failed still extraction, request one muted decoded frame
         # from Qt. Never advance the timeline playhead in this state.
-        if self.playing or not self.clips or self.priming:return
+        if self.playing or self.scrubbing or not self.clips or self.priming:return
         self.priming=True;self.audio.setMuted(True)
         self.prime_timeout.start(1500)
         if self.pending is None:self.player.play()
@@ -329,12 +362,15 @@ class Editor(QMainWindow):
         c=self.clips[i]
         self.still_decoder.request(c.path,round(pos*1000),c.duration)
     def seek(self,t):
-        self.first_frame_timer.stop();self.finish_prime();self.seek_timer.stop();self.queued_seek=None
+        self.end_scrub();self.first_frame_timer.stop();self.finish_prime();self.seek_timer.stop();self.queued_seek=None
         self.draw_head(t);i,pos=self.locate(self.head)
         if i<0:
+            if self.scrub_cache:self.scrub_cache.idle()
             self.still_decoder.clear();self.still.clear();self.preview.setCurrentWidget(self.still);self.player.stop();self.player.setSource(QUrl());return
         if not self.playing:
-            if self.player.source()!=QUrl.fromLocalFile(self.clips[i].path):
+            self.warm_scrub(i,pos)
+            self.paint_scrub()
+            if self.still.image.isNull():
                 self.still.clear('Loading preview…')
             self.request_still(i,pos)
         self.load_preview(i,pos)
@@ -368,7 +404,8 @@ class Editor(QMainWindow):
         if self.playing:self.pause();return
         if not self.clips:return
         if self.head>=self.duration()-.001:self.seek(0)
-        self.first_frame_timer.stop();self.finish_prime();self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
+        self.end_scrub();self.first_frame_timer.stop();self.finish_prime();self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
+        if self.scrub_cache:self.scrub_cache.idle()
         self.preview.setCurrentWidget(self.still if self.safe_preview else self.video);self.seek(self.head)
     def pause(self):
         was_playing=self.playing;self.playing=False;self.player.pause();self.play.setText('▶ Play')
@@ -403,6 +440,7 @@ class Editor(QMainWindow):
             self.gpu_direct=direct_gpu_eligible(self.export_clips,self.export_settings) and os.environ.get('DISCORD_CUT_GPU_DIRECT','1')!='0'
             args=build_export(self.export_clips,self.export_settings,str(self.temp_output),direct_gpu=self.gpu_direct);exe=tool('ffmpeg');self.total=export_duration(self.export_clips,self.export_settings.fps)
         except Exception as e:QMessageBox.warning(self,'Export setup failed',str(e));return
+        if self.scrub_cache:self.scrub_cache.idle()
         self.start_render(exe,args)
     def start_render(self,exe,args):
         self.proc=QProcess(self);self.log='';self.progress_buf='';self.cancelled=False;self.progress.setValue(0);self.progress.show();self.cancel.show();self.render.setEnabled(False);self.status.setText('Rendering with '+self.export_settings.encoder+(' • NVDEC → CUDA → NVENC' if self.gpu_direct else ' • standard filters')+'…')
@@ -441,6 +479,8 @@ class Editor(QMainWindow):
         if self.proc:
             if QMessageBox.question(self,'Render running','Cancel the current render and exit?')!=QMessageBox.StandardButton.Yes:e.ignore();return
             self.cancel_export();self.proc.waitForFinished(3000) if self.proc else None
+        self.end_scrub()
+        if self.scrub_cache:self.scrub_cache.close()
         self.still_decoder.clear()
         if self.still_decoder.proc:self.still_decoder.proc.waitForFinished(1000)
         e.accept()
