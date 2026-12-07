@@ -174,9 +174,46 @@ def linked_dimensions(value, axis, ratio):
     return even_dimension(w), even_dimension(h)
 
 
-def resolution_presets(clip):
-    """Use display geometry of the first timeline source, not fixed 16:9."""
-    w, h = source_dimensions(clip)
+FULL_CROP = (0., 0., 1., 1.)
+
+
+def validate_crop(crop):
+    if len(crop) != 4 or not all(math.isfinite(v) for v in crop):
+        raise ValueError('Invalid crop rectangle.')
+    l,t,r,b = crop
+    if not (0 <= l < r <= 1 and 0 <= t < b <= 1):
+        raise ValueError('Crop must stay inside the video.')
+    return tuple(crop)
+
+
+def crop_pixels(clip, crop):
+    """Normalized displayed-frame bounds -> even source pixel rectangle."""
+    l,t,r,b = validate_crop(crop)
+    w,h = (clip.height,clip.width) if clip.rotation % 180 else (clip.width,clip.height)
+    if w < 2 or h < 2:
+        raise ValueError('Cannot crop a source with unknown dimensions.')
+    def bounds(a,z,size):
+        end = size - size % 2
+        minimum = min(16,end)
+        lo = min(end-minimum, max(0, 2*round(a*size/2)))
+        hi = max(lo+minimum, min(end, 2*round(z*size/2)))
+        return lo,hi
+    x,x2 = bounds(l,r,w);y,y2 = bounds(t,b,h)
+    return x,y,x2-x,y2-y
+
+
+def cropped_dimensions(clip, crop=FULL_CROP):
+    w,h = source_dimensions(clip)
+    if clip is None or tuple(crop)==FULL_CROP or clip.width < 2 or clip.height < 2:
+        return w,h
+    _,_,cw,ch = crop_pixels(clip,crop)
+    rw,rh = (clip.height,clip.width) if clip.rotation % 180 else (clip.width,clip.height)
+    return w*cw/rw,h*ch/rh
+
+
+def resolution_presets(clip, crop=FULL_CROP):
+    """Use the visible crop's display geometry, not fixed 16:9."""
+    w, h = cropped_dimensions(clip,crop)
     ratio = w / h
     result = []
     seen = set()
@@ -185,7 +222,7 @@ def resolution_presets(clip):
         if size not in seen:
             seen.add(size)
             result.append((label, size))
-    add('Original', 1.)
+    add('Original' if tuple(crop)==FULL_CROP else 'Crop size', 1.)
     for fraction in (.75, .5, .25):
         add(f'{int(fraction*100)}%', fraction)
     for short_edge in (2160, 1440, 1080, 720, 480, 360):
@@ -203,8 +240,10 @@ class ExportSettings:
     audio: int = 128
     encoder: str = 'h264_nvenc'
     preset: str = 'p4'
+    crop: tuple[float,float,float,float] = FULL_CROP
 
     def validate(self):
+        validate_crop(self.crop)
         if not (16 <= self.width <= 8192 and 16 <= self.height <= 8192 and self.width % 2 == 0 and self.height % 2 == 0):
             raise ValueError('Resolution must use even dimensions from 16 to 8192.')
         if not (1 <= self.fps <= 120 and 100 <= self.bitrate <= 100000 and 32 <= self.audio <= 512):
@@ -274,7 +313,7 @@ def paste_clip(clips: list[Clip], item: Clip, seconds: float) -> tuple[list[Clip
 def direct_gpu_eligible(clips: list[Clip], s: ExportSettings) -> bool:
     # First conservative no-readback lane. 8-bit 4:2:0 NVDEC sources,
     # square pixels, no rotation/letterboxing, single input context.
-    if s.encoder != 'h264_nvenc' or len(clips) != 1:
+    if s.encoder != 'h264_nvenc' or len(clips) != 1 or tuple(s.crop)!=FULL_CROP:
         return False
     c = clips[0]
     return (c.codec in ('h264', 'hevc', 'av1', 'vp9') and
@@ -308,7 +347,11 @@ def build_export(clips: list[Clip], s: ExportSettings, output: str, *, direct_gp
         resize = (f'scale_cuda={s.width}:{s.height}:format=nv12:passthrough=0,setsar=1,fps={s.fps}' if direct_gpu else
                   f'scale={s.width}:{s.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
                   f'pad={s.width}:{s.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={s.fps},format=yuv420p')
-        filters.append(f'[{i}:v:0]setpts=PTS-STARTPTS,{resize},'
+        crop_filter = ''
+        if tuple(s.crop)!=FULL_CROP:
+            x,y,cw,ch = crop_pixels(c,s.crop)
+            crop_filter=f'crop={cw}:{ch}:{x}:{y}:exact=1,'
+        filters.append(f'[{i}:v:0]setpts=PTS-STARTPTS,{crop_filter}{resize},'
                        f'tpad=stop_mode=clone:stop_duration=1,trim=end_frame={n},setpts=N/({s.fps}*TB)[v{i}]')
         if c.has_audio:
             filters.append(f'[{i}:a:0]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,'
