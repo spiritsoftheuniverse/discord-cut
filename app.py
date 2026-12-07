@@ -125,16 +125,17 @@ class Timeline(QWidget):
 class PreviewFrame(QWidget):
     """One retained, aspect-fit preview image; paint does not decode or copy."""
     def __init__(self):
-        super().__init__();self.image=QImage();self.message='Drop a video to preview'
-    def set_image(self,image):
-        if not image.isNull():self.image=image;self.message='';self.update()
+        super().__init__();self.image=QImage();self.aspect=None;self.message='Drop a video to preview'
+    def set_image(self,image,aspect=None):
+        if not image.isNull():self.image=image;self.aspect=aspect;self.message='';self.update()
     def clear(self,message='Drop a video to preview'):
-        self.image=QImage();self.message=message;self.update()
+        self.image=QImage();self.aspect=None;self.message=message;self.update()
     def paintEvent(self,event):
         p=QPainter(self);p.fillRect(self.rect(),QColor('#10141a'))
         if not self.image.isNull():
-            size=self.image.size().scaled(self.size(),Qt.AspectRatioMode.KeepAspectRatio)
-            target=QRectF((self.width()-size.width())/2,(self.height()-size.height())/2,size.width(),size.height())
+            aspect=self.aspect or self.image.width()/max(1,self.image.height())
+            w=min(float(self.width()),self.height()*aspect);h=w/aspect
+            target=QRectF((self.width()-w)/2,(self.height()-h)/2,w,h)
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             p.drawImage(target,self.image)
         elif self.message:
@@ -313,6 +314,18 @@ class Editor(QMainWindow):
         self.head=max(0,min(t,self.duration()));self.timeline.playhead=self.head
         new=int(12+self.head*self.timeline.scale)
         self.timeline.update(old-6,20,13,93);self.timeline.update(new-6,20,13,93);self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}')
+    def preview_aspect(self):
+        i,_=self.locate(self.head)
+        if i<0:return None
+        c=self.clips[i]
+        if c.width<=0 or c.height<=0:return None
+        sar=1.
+        try:
+            a,b=map(int,c.sar.split(':'))
+            if a>0 and b>0:sar=a/b
+        except (ValueError,TypeError):pass
+        dar=c.width*sar/c.height
+        return 1/dar if c.rotation%180 else dar
     def warm_scrub(self,i,pos):
         c=self.clips[i]
         if self.scrub_cache is None:
@@ -330,7 +343,7 @@ class Editor(QMainWindow):
         image=QImage.fromData(data)
         if image.isNull():return
         self.shown_sample=(path,index)
-        self.still.set_image(image);self.preview.setCurrentWidget(self.still)
+        self.still.set_image(image,self.preview_aspect());self.preview.setCurrentWidget(self.still)
         # Continue polling for the exact cached sample if this was a nearby one.
     def queue_seek(self,t):
         if not self.scrubbing:
@@ -350,7 +363,7 @@ class Editor(QMainWindow):
         self.scrub_target=None;self.shown_sample=None
     def show_still(self,image):
         if self.playing or self.scrubbing:return
-        self.first_frame_timer.stop();self.still.set_image(image)
+        self.first_frame_timer.stop();self.still.set_image(image,self.preview_aspect())
         self.preview.setCurrentWidget(self.still)
         self.finish_prime()
     def still_error(self,message):
@@ -376,7 +389,7 @@ class Editor(QMainWindow):
             image=frame.toImage()
             if not image.isNull():self.show_still(image)
         elif self.playing and self.safe_preview:
-            self.still.set_image(frame.toImage())
+            self.still.set_image(frame.toImage(),self.preview_aspect())
     def request_still(self,i,pos):
         self.preview.setCurrentWidget(self.still)
         c=self.clips[i]
