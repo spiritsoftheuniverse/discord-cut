@@ -139,6 +139,63 @@ def detect_encoders(exe=None):
     return available, failures
 
 
+def even_dimension(value):
+    return max(16, min(8192, 2 * int(value / 2 + .5)))
+
+
+def source_dimensions(clip):
+    """Square-pixel display dimensions, respecting rotation and sample aspect."""
+    if clip is None or clip.width <= 0 or clip.height <= 0:
+        return 1920., 1080.
+    sar = 1.
+    try:
+        a, b = map(int, clip.sar.split(':'))
+        if a > 0 and b > 0:
+            sar = a / b
+    except (ValueError, TypeError):
+        pass
+    w, h = clip.width * sar, float(clip.height)
+    return (h, w) if clip.rotation % 180 else (w, h)
+
+
+def linked_dimensions(value, axis, ratio):
+    """Round to H.264-compatible even dimensions, retaining the locked ratio."""
+    if not math.isfinite(ratio) or ratio <= 0:
+        raise ValueError('Invalid aspect ratio')
+    if axis == 'width':
+        w, h = float(value), value / ratio
+    else:
+        w, h = value * ratio, float(value)
+    scale = min(1., 8192 / max(w, h))
+    w, h = w * scale, h * scale
+    if min(w, h) < 16:
+        scale = min(16 / min(w, h), 8192 / max(w, h))
+        w, h = w * scale, h * scale
+    return even_dimension(w), even_dimension(h)
+
+
+def resolution_presets(clip):
+    """Use display geometry of the first timeline source, not fixed 16:9."""
+    w, h = source_dimensions(clip)
+    ratio = w / h
+    result = []
+    seen = set()
+    def add(label, scale):
+        size = linked_dimensions(w * scale, 'width', ratio)
+        if size not in seen:
+            seen.add(size)
+            result.append((label, size))
+    add('Original', 1.)
+    for long_edge, label in [(3840,'2160p class'), (2560,'1440p class'),
+                             (1920,'1080p class'), (1280,'720p class'),
+                             (854,'480p class'), (640,'360p class')]:
+        if long_edge < max(w, h):
+            add(label, long_edge / max(w, h))
+    for fraction in (.75, .5, .25):
+        add(f'{int(fraction*100)}%', fraction)
+    return result
+
+
 @dataclass(frozen=True)
 class ExportSettings:
     width: int = 1280
