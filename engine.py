@@ -186,13 +186,11 @@ def resolution_presets(clip):
             seen.add(size)
             result.append((label, size))
     add('Original', 1.)
-    for long_edge, label in [(3840,'2160p class'), (2560,'1440p class'),
-                             (1920,'1080p class'), (1280,'720p class'),
-                             (854,'480p class'), (640,'360p class')]:
-        if long_edge < max(w, h):
-            add(label, long_edge / max(w, h))
     for fraction in (.75, .5, .25):
         add(f'{int(fraction*100)}%', fraction)
+    for short_edge in (2160, 1440, 1080, 720, 480, 360):
+        if short_edge < min(w, h):
+            add(f'{short_edge}p short edge', short_edge / min(w, h))
     return result
 
 
