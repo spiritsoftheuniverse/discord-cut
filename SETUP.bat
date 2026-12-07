@@ -14,10 +14,9 @@ if errorlevel 1 goto fail
 if errorlevel 1 goto fail
 ".venv\Scripts\python.exe" -c "from engine import tool; print('FFmpeg:',tool('ffmpeg')); print('FFprobe:',tool('ffprobe'))"
 if errorlevel 1 (
-  echo Install FFmpeg or copy ffmpeg.exe and ffprobe.exe to the bin folder.
-  echo Optional install: winget install --id Gyan.FFmpeg -e
-  echo Then open a new terminal before running RUN.bat.
-  exit /b 1
+  echo FFmpeg missing. Installing local verified Windows binaries...
+  ".venv\Scripts\python.exe" fetch_ffmpeg.py bin
+  if errorlevel 1 goto fail
 )
 echo Setup complete. Run RUN.bat.
 exit /b 0
