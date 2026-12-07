@@ -13,7 +13,7 @@ MAX_BYTES = 48 * 1024 * 1024
 def command(exe, path, first, count):
     return [exe, '-hide_banner', '-nostdin', '-loglevel', 'error',
             '-ss', f'{first/FPS:.9f}', '-i', path, '-map', '0:v:0', '-an', '-sn',
-            '-vf', f'fps={FPS}:round=near,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2,setsar=1',
+            '-vf', f'fps={FPS}:round=near,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1',
             '-frames:v', str(count), '-threads', '1', '-c:v', 'mjpeg', '-q:v', '5',
             '-f', 'image2pipe', 'pipe:1']
 
