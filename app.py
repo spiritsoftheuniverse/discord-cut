@@ -290,7 +290,7 @@ class Editor(QMainWindow):
         self.res.addItem('Custom',None)
         if initialize:
             self.res_initialized=True
-            w,h=geometry;scale=min(1.,1280/max(w,h))
+            w,h=geometry;scale=min(1.,720/min(w,h))
             self.set_dimensions(*linked_dimensions(w*scale,'width',w/h),ratio=w/h)
         self.sync_resolution_choice()
         self.res.blockSignals(False)
