@@ -1,4 +1,4 @@
-# Discord Cut
+# Quick Clip Editor
 
 A deliberately small, local video editor for cutting recordings, assembling clips, and exporting Discord-friendly H.264 MP4 files. No accounts, cloud uploads, GPU editing framework, or heavyweight build system. Python/PySide6 handles the interface; FFmpeg handles the media pipeline. NVIDIA NVENC is the default encoder.
 
@@ -32,7 +32,7 @@ The estimate uses `(video kb/s + audio kb/s) × seconds / 8000` decimal MB, excl
 
 ### Readback optimization (first pass)
 
-Preview stays in Qt's `QVideoWidget` native presentation path, with no explicit CPU pixel mapping, frame conversion, screenshot or thumbnail readback. The latest requested seek is dispatched at most once per 33 ms during scrubbing; the playhead updates immediately. Timeline repaints are restricted to the old/new playhead strips; file metadata is cached by path, size and modification time. Actual decoder/texture interoperability depends on Qt, driver and codec.
+Playback uses Qt's `QVideoWidget` native presentation path. Paused preview uses asynchronous FFmpeg PNG extraction capped at 960×540; on first load, a muted Qt single-frame preroll provides a fallback without starting timeline playback. `RUN_SAFE.bat` enables software preview for incompatible hardware surfaces. The latest requested seek is dispatched at most once per 33 ms during scrubbing; the playhead updates immediately. Timeline repaints are restricted to the old/new playhead strips; file metadata is cached by path, size and modification time. Actual decoder/texture interoperability depends on Qt, driver and codec.
 
 Eligible single-clip exports (8-bit 4:2:0 H.264/HEVC/AV1/VP9, square pixels, no rotation, matching output aspect ratio) attempt NVDEC → CUDA scale → NVENC without `hwdownload`. If this fails, the app retries with the original CPU filter path and **still uses NVENC**. Multi-clip and letterboxed projects retain the proven standard filter graph; CPU encoding is only used when explicitly selected. Set `DISCORD_CUT_GPU_DIRECT=0` to disable the direct path. Single-clip exports skip the unnecessary concat filter. No GPU benchmark has been run yet. Preview is codec-dependent (Qt Multimedia); FFmpeg export supports more inputs. Preview seek accuracy is player-dependent; export cuts use accurate FFmpeg seeking, rounded to output frames. Extremely short ranges or exotic media may need a slightly longer trim. This first version has one video/audio track, no transitions, effects, subtitles, or multi-track compositing. It is designed for fast edits, not professional editing.
 
