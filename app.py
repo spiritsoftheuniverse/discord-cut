@@ -12,10 +12,10 @@ from PySide6.QtCore import Qt, QUrl, QProcess, QRectF, Signal, QTimer, QPointF, 
 from PySide6.QtGui import QColor, QPainter, QPen, QFont, QKeySequence, QShortcut, QImage, QIcon, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QScrollArea, QComboBox, QSpinBox, QDoubleSpinBox, QSlider, QProgressBar,
-    QFrame, QSizePolicy, QStackedWidget)
+    QFrame, QSizePolicy, QStackedWidget, QToolButton)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
-from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, cut_clip, paste_clip, tool, ENCODERS, detect_encoders
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, cut_clip, paste_clip, tool, ENCODERS, detect_encoders, source_dimensions, resolution_presets, linked_dimensions, even_dimension
 from scrub_cache import ScrubCache
 
 
@@ -218,9 +218,21 @@ class Editor(QMainWindow):
         self.player.positionChanged.connect(self.position_changed);self.player.mediaStatusChanged.connect(self.media_status);self.player.errorOccurred.connect(self.preview_error)
         sidebar=QFrame();sidebar.setObjectName('panel');sidebar.setFixedWidth(300); side=QVBoxLayout(sidebar);side.setContentsMargins(16,14,16,14);middle.addWidget(sidebar)
         lab=QLabel('EXPORT');lab.setObjectName('section');side.addWidget(lab)
-        self.res=QComboBox();self.res.addItems(['1280 × 720','1920 × 1080','854 × 480','640 × 360','2560 × 1440','3840 × 2160','Custom']);side.addWidget(self.res)
-        dims=QHBoxLayout();self.width_box=self.spin(16,8192,1280,2);self.height_box=self.spin(16,8192,720,2);dims.addWidget(self.width_box);dims.addWidget(QLabel('×'));dims.addWidget(self.height_box);side.addLayout(dims)
-        self.res.currentTextChanged.connect(self.resolution);self.resolution(self.res.currentText())
+        self.res=QComboBox();side.addWidget(QLabel('Resolution'));side.addWidget(self.res)
+        self.res_reference=None;self.lock_ratio=1280/720;self.changing_dims=False
+        dims=QHBoxLayout();self.width_box=self.spin(16,8192,1280,2);self.height_box=self.spin(16,8192,720,2)
+        for box in (self.width_box,self.height_box):
+            box.setKeyboardTracking(False);box.setMinimumWidth(75)
+        self.width_box.setToolTip('Output width in pixels');self.height_box.setToolTip('Output height in pixels')
+        dims.addWidget(self.width_box,1);dims.addWidget(QLabel('×'));dims.addWidget(self.height_box,1)
+        self.ratio_link=QToolButton();self.ratio_link.setCheckable(True);self.ratio_link.setChecked(True)
+        self.ratio_link.setText('Linked');self.ratio_link.setToolTip('Keep aspect ratio when editing either dimension')
+        dims.addWidget(self.ratio_link);side.addLayout(dims)
+        self.refresh_resolutions()
+        self.res.currentIndexChanged.connect(self.resolution)
+        self.ratio_link.toggled.connect(self.ratio_toggled)
+        self.width_box.valueChanged.connect(lambda v:self.dimension_changed('width',v))
+        self.height_box.valueChanged.connect(lambda v:self.dimension_changed('height',v))
         self.fps=QComboBox();self.fps.addItems(['24','30','60','120']);self.fps.setCurrentText('60');self.field(side,'Frame rate',self.fps)
         self.bitrate=self.spin(100,100000,3500,100);self.bitrate.setSuffix(' kb/s');self.field(side,'Video CBR',self.bitrate)
         self.audio_rate=self.spin(32,512,128,16);self.audio_rate.setSuffix(' kb/s');self.field(side,'AAC audio',self.audio_rate)
@@ -232,7 +244,7 @@ class Editor(QMainWindow):
         self.render=self.button('Render MP4',self.export);self.render.setObjectName('primary');side.addWidget(self.render)
         self.progress=QProgressBar();self.progress.setRange(0,1000);self.progress.setValue(0);self.progress.hide();side.addWidget(self.progress)
         self.cancel=self.button('Cancel render',self.cancel_export);self.cancel.hide();side.addWidget(self.cancel)
-        for w in [self.width_box,self.height_box,self.bitrate,self.audio_rate]:w.valueChanged.connect(self.update_info)
+        for w in [self.bitrate,self.audio_rate]:w.valueChanged.connect(self.update_info)
         for w in [self.fps,self.encoder,self.preset]:w.currentTextChanged.connect(self.update_info)
         transport=QHBoxLayout();self.play=self.button('▶ Play',self.toggle);transport.addWidget(self.play);self.clock=QLabel('00:00.000 / 00:00.000');transport.addWidget(self.clock);transport.addStretch();transport.addWidget(QLabel('Zoom'));zoom=QSlider(Qt.Orientation.Horizontal);zoom.setRange(15,240);zoom.setValue(90);zoom.setFixedWidth(125);transport.addWidget(zoom);root.addLayout(transport)
         self.timeline=Timeline();self.timeline.seek.connect(self.queue_seek);self.timeline.seek_finished.connect(self.seek);self.timeline.selected.connect(self.select);self.timeline.edit.connect(self.apply_edit);self.timeline.files.connect(self.add_files);zoom.valueChanged.connect(self.zoom)
@@ -264,10 +276,49 @@ class Editor(QMainWindow):
         b=QSpinBox();b.setRange(lo,hi);b.setSingleStep(step);b.setValue(v);return b
     def field(self,layout,name,w):
         row=QHBoxLayout();row.addWidget(QLabel(name));row.addStretch();row.addWidget(w);layout.addLayout(row)
-    def resolution(self,t):
-        custom=t=='Custom';self.width_box.setEnabled(custom);self.height_box.setEnabled(custom)
-        if not custom:
-            w,h=map(int,t.split(' × '));self.width_box.setValue(w);self.height_box.setValue(h)
+    def refresh_resolutions(self,initialize=False):
+        # A single canvas for the project, referenced to the first timeline
+        # source. Scrubbing never changes export settings.
+        clip=self.clips[0] if self.clips else None
+        geometry=source_dimensions(clip)
+        if self.res_reference==geometry and not initialize:return
+        self.res_reference=geometry
+        self.res.blockSignals(True);self.res.clear()
+        for label,size in resolution_presets(clip):
+            self.res.addItem(f'{size[0]} × {size[1]}  ({label})',size)
+        self.res.addItem('Custom',None)
+        if initialize:
+            w,h=geometry;scale=min(1.,1280/max(w,h))
+            self.set_dimensions(*linked_dimensions(w*scale,'width',w/h),ratio=w/h)
+        self.sync_resolution_choice()
+        self.res.blockSignals(False)
+    def sync_resolution_choice(self):
+        size=(self.width_box.value(),self.height_box.value())
+        idx=next((i for i in range(self.res.count()-1) if tuple(self.res.itemData(i))==size),self.res.count()-1)
+        blocked=self.res.blockSignals(True);self.res.setCurrentIndex(idx);self.res.blockSignals(blocked)
+    def set_dimensions(self,w,h,ratio=None):
+        self.changing_dims=True
+        self.width_box.setValue(even_dimension(w));self.height_box.setValue(even_dimension(h))
+        self.changing_dims=False
+        if ratio is not None:self.lock_ratio=ratio
+        self.sync_resolution_choice()
+        if hasattr(self,'estimate'):self.update_info()
+    def resolution(self,index):
+        size=self.res.itemData(index)
+        if size is not None:
+            w,h=self.res_reference
+            self.set_dimensions(*size,ratio=w/h)
+    def ratio_toggled(self,checked):
+        self.ratio_link.setText('Linked' if checked else 'Unlinked')
+        self.ratio_link.setToolTip('Keep aspect ratio' if checked else 'Edit width and height independently')
+        if checked:self.lock_ratio=self.width_box.value()/self.height_box.value()
+    def dimension_changed(self,axis,value):
+        if self.changing_dims:return
+        if self.ratio_link.isChecked():
+            w,h=linked_dimensions(value,axis,self.lock_ratio)
+        else:
+            w,h=self.width_box.value(),self.height_box.value()
+        self.set_dimensions(w,h)
     def settings(self):
         return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),self.encoder.currentData() or 'libx264',self.preset.currentText())
     def duration(self):return sum(c.length for c in self.clips)
@@ -292,7 +343,7 @@ class Editor(QMainWindow):
     def apply_edit(self,clips,index,head=None):
         self.undo.append(self.snapshot());self.redo.clear();self.restore((list(clips),index,max(0.,min(self.head if head is None else head,sum(c.length for c in clips)))))
     def restore(self,state):
-        self.pause();self.clips,self.index,self.head=state; self.preview_index=-1;self.pending=None;self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
+        self.pause();was_empty=not self.clips;self.clips,self.index,self.head=state; self.preview_index=-1;self.pending=None;self.refresh_resolutions(initialize=was_empty and bool(self.clips));self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
     def do_undo(self):
         if self.undo:self.redo.append(self.snapshot());self.restore(self.undo.pop())
     def do_redo(self):
@@ -480,7 +531,7 @@ class Editor(QMainWindow):
             for item in data['clips']:
                 c=probe(item['path']);clips.append(c.trim(float(item['start']),min(float(item['end']),c.duration)))
             settings=ExportSettings(**data['settings']);settings.validate()
-            self.res.setCurrentText('Custom');self.width_box.setValue(settings.width);self.height_box.setValue(settings.height);self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.requested_encoder=settings.encoder;idx=self.encoder.findData(settings.encoder);self.encoder.setCurrentIndex(idx) if idx>=0 else None;self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.seek(0)
+            self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.requested_encoder=settings.encoder;idx=self.encoder.findData(settings.encoder);self.encoder.setCurrentIndex(idx) if idx>=0 else None;self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.set_dimensions(settings.width,settings.height,ratio=settings.width/settings.height);self.seek(0)
         except Exception as e:QMessageBox.warning(self,'Open failed',str(e))
     def export_suggestion(self):
         # Persist per Windows user, across source updates and portable launches.
@@ -551,7 +602,7 @@ class Editor(QMainWindow):
         e.accept()
 
 
-STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QLabel{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QFrame#panel QPushButton#primary{background-color:#4de3b0;color:#092a20;font-size:12pt;font-weight:700;border:1px solid #8bffdb;border-radius:6px;padding:13px} QFrame#panel QPushButton#primary:hover{background-color:#8bffdb;color:#092a20} QFrame#panel QPushButton#primary:pressed{background-color:#31bb90} QFrame#panel QPushButton#primary:disabled{background-color:#374b49;color:#9eafad;border-color:#536b66} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
+STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QLabel{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QFrame#panel QPushButton#primary{background-color:#4de3b0;color:#092a20;font-size:12pt;font-weight:700;border:1px solid #8bffdb;border-radius:6px;padding:13px} QFrame#panel QPushButton#primary:hover{background-color:#8bffdb;color:#092a20} QFrame#panel QPushButton#primary:pressed{background-color:#31bb90} QFrame#panel QPushButton#primary:disabled{background-color:#374b49;color:#9eafad;border-color:#536b66} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px;padding-right:22px} QComboBox::drop-down{width:20px;border-left:1px solid #536177;subcontrol-origin:padding;subcontrol-position:top right} QComboBox::down-arrow{image:url(ARROW_DOWN);width:12px;height:12px} QSpinBox::up-button,QSpinBox::down-button{width:20px;border-left:1px solid #536177;subcontrol-origin:border} QSpinBox::up-button{subcontrol-position:top right} QSpinBox::down-button{subcontrol-position:bottom right} QSpinBox::up-arrow{image:url(ARROW_UP);width:10px;height:8px} QSpinBox::down-arrow{image:url(ARROW_DOWN);width:10px;height:8px} QToolButton{background:#354253;border:1px solid #536177;border-radius:4px;padding:5px;color:#e7edf5} QToolButton:checked{background:#1e6554;border-color:#68d5b2;color:#e9fff7} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
 if __name__=='__main__':
     if sys.platform=='win32':
         # Give the running Python GUI its own taskbar application identity.
@@ -559,4 +610,4 @@ if __name__=='__main__':
             import ctypes
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('QuickClipEditor.Desktop')
         except (AttributeError,OSError):pass
-    app=QApplication(sys.argv);app.setApplicationName(APP_NAME);app.setApplicationDisplayName(APP_NAME);app.setWindowIcon(video_icon());app.setStyle('Fusion');app.setStyleSheet(STYLE);window=Editor();window.show();window.add_files(sys.argv[1:]) if len(sys.argv)>1 else None;sys.exit(app.exec())
+    app=QApplication(sys.argv);app.setApplicationName(APP_NAME);app.setApplicationDisplayName(APP_NAME);app.setWindowIcon(video_icon());app.setStyle('Fusion');app.setStyleSheet(STYLE.replace('ARROW_UP',(Path(__file__).resolve().parent/'ui'/'up.svg').as_posix()).replace('ARROW_DOWN',(Path(__file__).resolve().parent/'ui'/'down.svg').as_posix()));window=Editor();window.show();window.add_files(sys.argv[1:]) if len(sys.argv)>1 else None;sys.exit(app.exec())
