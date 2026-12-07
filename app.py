@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QFrame, QSizePolicy, QStackedWidget, QToolButton)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6 import QtSvg  # ensure SVG icon support in frozen Windows builds
 from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, cut_clip, paste_clip, tool, ENCODERS, detect_encoders, source_dimensions, resolution_presets, linked_dimensions, even_dimension
 from scrub_cache import ScrubCache
 
@@ -219,14 +220,14 @@ class Editor(QMainWindow):
         sidebar=QFrame();sidebar.setObjectName('panel');sidebar.setFixedWidth(300); side=QVBoxLayout(sidebar);side.setContentsMargins(16,14,16,14);middle.addWidget(sidebar)
         lab=QLabel('EXPORT');lab.setObjectName('section');side.addWidget(lab)
         self.res=QComboBox();side.addWidget(QLabel('Resolution'));side.addWidget(self.res)
-        self.res_reference=None;self.lock_ratio=1280/720;self.changing_dims=False
+        self.res_reference=None;self.res_initialized=False;self.lock_ratio=1280/720;self.changing_dims=False
         dims=QHBoxLayout();self.width_box=self.spin(16,8192,1280,2);self.height_box=self.spin(16,8192,720,2)
         for box in (self.width_box,self.height_box):
             box.setKeyboardTracking(False);box.setMinimumWidth(75)
         self.width_box.setToolTip('Output width in pixels');self.height_box.setToolTip('Output height in pixels')
         dims.addWidget(self.width_box,1);dims.addWidget(QLabel('×'));dims.addWidget(self.height_box,1)
         self.ratio_link=QToolButton();self.ratio_link.setCheckable(True);self.ratio_link.setChecked(True)
-        self.ratio_link.setText('Linked');self.ratio_link.setToolTip('Keep aspect ratio when editing either dimension')
+        self.ratio_link.setText('Linked');self.ratio_link.setIcon(QIcon(str(Path(__file__).resolve().parent/'ui'/'link.svg')));self.ratio_link.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon);self.ratio_link.setToolTip('Keep aspect ratio when editing either dimension')
         dims.addWidget(self.ratio_link);side.addLayout(dims)
         self.refresh_resolutions()
         self.res.currentIndexChanged.connect(self.resolution)
@@ -288,6 +289,7 @@ class Editor(QMainWindow):
             self.res.addItem(f'{size[0]} × {size[1]}  ({label})',size)
         self.res.addItem('Custom',None)
         if initialize:
+            self.res_initialized=True
             w,h=geometry;scale=min(1.,1280/max(w,h))
             self.set_dimensions(*linked_dimensions(w*scale,'width',w/h),ratio=w/h)
         self.sync_resolution_choice()
@@ -307,9 +309,11 @@ class Editor(QMainWindow):
         size=self.res.itemData(index)
         if size is not None:
             w,h=self.res_reference
+            self.res_initialized=True
             self.set_dimensions(*size,ratio=w/h)
     def ratio_toggled(self,checked):
         self.ratio_link.setText('Linked' if checked else 'Unlinked')
+        self.ratio_link.setIcon(QIcon(str(Path(__file__).resolve().parent/'ui'/('link.svg' if checked else 'unlink.svg'))))
         self.ratio_link.setToolTip('Keep aspect ratio' if checked else 'Edit width and height independently')
         if checked:self.lock_ratio=self.width_box.value()/self.height_box.value()
     def dimension_changed(self,axis,value):
@@ -318,6 +322,7 @@ class Editor(QMainWindow):
             w,h=linked_dimensions(value,axis,self.lock_ratio)
         else:
             w,h=self.width_box.value(),self.height_box.value()
+        self.res_initialized=True
         self.set_dimensions(w,h)
     def settings(self):
         return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),self.encoder.currentData() or 'libx264',self.preset.currentText())
@@ -343,7 +348,7 @@ class Editor(QMainWindow):
     def apply_edit(self,clips,index,head=None):
         self.undo.append(self.snapshot());self.redo.clear();self.restore((list(clips),index,max(0.,min(self.head if head is None else head,sum(c.length for c in clips)))))
     def restore(self,state):
-        self.pause();was_empty=not self.clips;self.clips,self.index,self.head=state; self.preview_index=-1;self.pending=None;self.refresh_resolutions(initialize=was_empty and bool(self.clips));self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
+        self.pause();self.clips,self.index,self.head=state; self.preview_index=-1;self.pending=None;self.refresh_resolutions(initialize=not self.res_initialized and bool(self.clips));self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
     def do_undo(self):
         if self.undo:self.redo.append(self.snapshot());self.restore(self.undo.pop())
     def do_redo(self):
@@ -602,7 +607,7 @@ class Editor(QMainWindow):
         e.accept()
 
 
-STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QLabel{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QFrame#panel QPushButton#primary{background-color:#4de3b0;color:#092a20;font-size:12pt;font-weight:700;border:1px solid #8bffdb;border-radius:6px;padding:13px} QFrame#panel QPushButton#primary:hover{background-color:#8bffdb;color:#092a20} QFrame#panel QPushButton#primary:pressed{background-color:#31bb90} QFrame#panel QPushButton#primary:disabled{background-color:#374b49;color:#9eafad;border-color:#536b66} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px;padding-right:22px} QComboBox::drop-down{width:20px;border-left:1px solid #536177;subcontrol-origin:padding;subcontrol-position:top right} QComboBox::down-arrow{image:url(ARROW_DOWN);width:12px;height:12px} QSpinBox::up-button,QSpinBox::down-button{width:20px;border-left:1px solid #536177;subcontrol-origin:border} QSpinBox::up-button{subcontrol-position:top right} QSpinBox::down-button{subcontrol-position:bottom right} QSpinBox::up-arrow{image:url(ARROW_UP);width:10px;height:8px} QSpinBox::down-arrow{image:url(ARROW_DOWN);width:10px;height:8px} QToolButton{background:#354253;border:1px solid #536177;border-radius:4px;padding:5px;color:#e7edf5} QToolButton:checked{background:#1e6554;border-color:#68d5b2;color:#e9fff7} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
+STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QLabel{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QFrame#panel QPushButton#primary{background-color:#4de3b0;color:#092a20;font-size:12pt;font-weight:700;border:1px solid #8bffdb;border-radius:6px;padding:13px} QFrame#panel QPushButton#primary:hover{background-color:#8bffdb;color:#092a20} QFrame#panel QPushButton#primary:pressed{background-color:#31bb90} QFrame#panel QPushButton#primary:disabled{background-color:#374b49;color:#9eafad;border-color:#536b66} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px;padding-right:22px} QComboBox::drop-down{width:20px;border-left:1px solid #536177;subcontrol-origin:padding;subcontrol-position:top right} QComboBox::down-arrow{image:url("ARROW_DOWN");width:12px;height:12px} QSpinBox::up-button,QSpinBox::down-button{width:20px;border-left:1px solid #536177;subcontrol-origin:border} QSpinBox::up-button{subcontrol-position:top right} QSpinBox::down-button{subcontrol-position:bottom right} QSpinBox::up-arrow{image:url("ARROW_UP");width:10px;height:8px} QSpinBox::down-arrow{image:url("ARROW_DOWN");width:10px;height:8px} QToolButton{background:#354253;border:1px solid #536177;border-radius:4px;padding:5px;color:#e7edf5} QToolButton:checked{background:#1e6554;border-color:#68d5b2;color:#e9fff7} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
 if __name__=='__main__':
     if sys.platform=='win32':
         # Give the running Python GUI its own taskbar application identity.
