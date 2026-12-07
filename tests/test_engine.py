@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, tool
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, cut_clip, paste_clip, tool
 
 class EngineTests(unittest.TestCase):
     def test_cut(self):
@@ -12,6 +12,23 @@ class EngineTests(unittest.TestCase):
         clips,i=split_at([clip],3)
         self.assertEqual(i,1);self.assertEqual([(c.start,c.end) for c in clips],[(0,3),(3,10)])
         self.assertAlmostEqual(estimate_mb(clips,ExportSettings()),4.535)
+    def test_clipboard_insert(self):
+        a=Clip('a.mp4',20,3,13,True)
+        b=Clip('b.mp4',9,2,5,False)
+        c=Clip('c.mp4',10,0,4,True)
+        out,item,i,head=cut_clip([a,b,c],1,12)
+        self.assertEqual((out,item,i,head),([a,c],b,1,10))
+        out,i,head=paste_clip(out,item,4)
+        self.assertEqual((i,head),(1,4))
+        self.assertEqual(out,[a.trim(3,7),b,a.trim(7,13),c])
+        self.assertEqual(sum(x.length for x in out),17)
+        for pos,expected in [(0,[b,a,c]),(10,[a,b,c]),(14,[a,c,b]),(100,[a,c,b])]:
+            self.assertEqual(paste_clip([a,c],b,pos)[0],expected)
+        self.assertEqual(paste_clip([],b,0),([b],0,0))
+        self.assertEqual(cut_clip([b],0,1),([],b,-1,0))
+        self.assertEqual(cut_clip([a,b,c],1,15)[3],12)
+        self.assertEqual(cut_clip([a,b,c],1,4)[3],4)
+        self.assertEqual(len(paste_clip([a,c],b,10-1e-9)[0]),3)
     def test_nvenc_args(self):
         a=build_export([Clip('source.mp4',10,2,4,True)],ExportSettings(), 'output.mp4')
         for k,v in [('-c:v','h264_nvenc'),('-rc','cbr'),('-b:v','3500k'),('-maxrate','3500k'),('-minrate','3500k'),('-bufsize','7000k')]:self.assertEqual(a[a.index(k)+1],v)
