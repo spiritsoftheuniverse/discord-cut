@@ -1,0 +1,309 @@
+from __future__ import annotations
+import json
+import os
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from PySide6.QtCore import Qt, QUrl, QProcess, QRectF, Signal, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen, QFont, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
+    QFileDialog, QMessageBox, QScrollArea, QComboBox, QSpinBox, QDoubleSpinBox, QSlider, QProgressBar,
+    QFrame, QSizePolicy)
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PySide6.QtMultimediaWidgets import QVideoWidget
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, tool
+
+
+def timecode(t):
+    t=max(0,t); return f'{int(t//60):02d}:{t%60:06.3f}'
+
+
+class Timeline(QWidget):
+    seek = Signal(float)
+    selected = Signal(int)
+    edit = Signal(object, int)
+    files = Signal(list)
+    def __init__(self):
+        super().__init__(); self.clips=[]; self.playhead=0.; self.index=-1; self.scale=90.; self.drag=None
+        self.setMinimumHeight(116); self.setAcceptDrops(True); self.setMouseTracking(True)
+    def set_data(self, clips, index):
+        self.clips=list(clips); self.index=index; self.resize_timeline(); self.update()
+    def resize_timeline(self):
+        self.setMinimumWidth(max(600, int(24+sum(c.length for c in self.clips)*self.scale)))
+    def spans(self):
+        x=12.
+        for i,c in enumerate(self.clips):
+            w=c.length*self.scale; yield i,c,x,w; x+=w
+    def paintEvent(self, e):
+        p=QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(),QColor('#141821')); p.setFont(QFont('Segoe UI',9))
+        step=next((s for s in [.25,.5,1,2,5,10,15,30,60,120,300,600] if s*self.scale>=65),600)
+        start=max(0,int((e.rect().left()-12)/(step*self.scale)))
+        for i in range(start,int((e.rect().right()-12)/(step*self.scale))+2):
+            x=12+i*step*self.scale; p.setPen(QColor('#596576')); p.drawLine(int(x),20,int(x),29)
+            p.drawText(int(x)+3,16,timecode(i*step)[:-4])
+        if not self.clips:
+            p.setPen(QColor('#91a0b3')); p.drawText(QRectF(12,32,self.width()-24,67),Qt.AlignmentFlag.AlignCenter,'Drop videos here  •  then scrub, slice and drag to rearrange')
+        colors=['#244d66','#3b456f','#385d54','#69495d']
+        for i,c,x,w in self.spans():
+            if x+w<e.rect().left() or x>e.rect().right():continue
+            rect=QRectF(x,32,max(1,w-2),69); p.setPen(QPen(QColor('#8be0ff' if i==self.index else '#566476'),2 if i==self.index else 1)); p.setBrush(QColor(colors[i%4])); p.drawRoundedRect(rect,4,4)
+            if w>24:
+                p.save(); p.setClipRect(rect.adjusted(7,0,-6,0)); p.setPen(QColor('#f2f6fa'))
+                p.drawText(int(x+10),53,f'{i+1:02d}  {c.name}'); p.setPen(QColor('#c8d5e1')); p.drawText(int(x+10),75,f'{timecode(c.start)} – {timecode(c.end)}'); p.restore()
+                p.setPen(QPen(QColor('#bac8d8'),2)); p.drawLine(int(x+4),79,int(x+4),92); p.drawLine(int(x+w-6),79,int(x+w-6),92)
+        if self.drag and self.drag[0]=='move' and abs(self.drag[3]-self.drag[2])>5:
+            x=self.drag[3]; p.setPen(QPen(QColor('#70e3b8'),2)); p.drawLine(int(x),30,int(x),105)
+        x=12+self.playhead*self.scale; p.setPen(QPen(QColor('#ffce70'),2)); p.drawLine(int(x),24,int(x),110); p.setBrush(QColor('#ffce70')); p.drawEllipse(QRectF(x-4,21,8,8)); p.end()
+    def position(self,x): return max(0.,min(sum(c.length for c in self.clips),(x-12)/self.scale))
+    def mousePressEvent(self,e):
+        if e.button()!=Qt.MouseButton.LeftButton:return
+        x=e.position().x(); y=e.position().y()
+        if y<30: self.drag=('seek',); self.seek.emit(self.position(x)); return
+        for i,c,a,w in self.spans():
+            if a<=x<=a+w:
+                self.selected.emit(i)
+                mode='left' if w>24 and x-a<7 else 'right' if w>24 and a+w-x<7 else 'move'
+                self.drag=(mode,i,x,x,c); self.seek.emit(self.position(x)); return
+        self.drag=('seek',); self.seek.emit(self.position(x))
+    def mouseMoveEvent(self,e):
+        x=e.position().x()
+        if self.drag:
+            if self.drag[0]=='seek':self.seek.emit(self.position(x));return
+            mode,i,origin,_,c=self.drag; self.drag=(mode,i,origin,x,c); self.update(); return
+        edge=any(w>24 and (abs(x-a)<7 or abs(x-a-w)<7) for _,_,a,w in self.spans())
+        self.setCursor(Qt.CursorShape.SizeHorCursor if edge and e.position().y()>30 else Qt.CursorShape.ArrowCursor)
+    def mouseReleaseEvent(self,e):
+        if not self.drag:return
+        d=self.drag;self.drag=None;self.update()
+        if d[0]=='seek':return
+        mode,i,origin,x,c=d
+        if abs(x-origin)<5:return
+        out=list(self.clips)
+        if mode=='move':
+            insert=sum(1 for j,_,a,w in self.spans() if j!=i and x>a+w/2)
+            item=out.pop(i);out.insert(insert,item)
+            if insert!=i:self.edit.emit(out,insert)
+        else:
+            delta=(x-origin)/self.scale
+            if mode=='left':out[i]=c.trim(max(0,min(c.end-.025,c.start+delta)),c.end)
+            else:out[i]=c.trim(c.start,max(c.start+.025,min(c.duration,c.end+delta)))
+            self.edit.emit(out,i)
+    def dragEnterEvent(self,e):
+        if e.mimeData().hasUrls():e.acceptProposedAction()
+    def dropEvent(self,e):
+        self.files.emit([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]); e.acceptProposedAction()
+
+
+class Editor(QMainWindow):
+    def __init__(self):
+        super().__init__(); self.setWindowTitle('Discord Cut'); self.resize(1200,760); self.setAcceptDrops(True)
+        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[]; self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
+        central=QWidget(); self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
+        bar=QHBoxLayout(); title=QLabel('DISCORD CUT');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
+        for label,fn in [('Add videos',self.add_dialog),('Open project',self.open_project),('Save project',self.save_project)]:bar.addWidget(self.button(label,fn))
+        root.addLayout(bar)
+        middle=QHBoxLayout();root.addLayout(middle,1)
+        self.video=QVideoWidget();self.video.setMinimumSize(400,220);self.video.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding);middle.addWidget(self.video,1)
+        self.player=QMediaPlayer(self);self.audio=QAudioOutput(self);self.audio.setVolume(.65);self.player.setAudioOutput(self.audio);self.player.setVideoOutput(self.video)
+        # QVideoWidget owns native texture presentation. Never call map(),
+        # toImage(), grab(), or build CPU thumbnails during playback.
+        self.seek_timer=QTimer(self);self.seek_timer.setSingleShot(True);self.seek_timer.setInterval(33)
+        self.seek_timer.timeout.connect(self.flush_seek);self.queued_seek=None
+        self.player.positionChanged.connect(self.position_changed);self.player.mediaStatusChanged.connect(self.media_status);self.player.errorOccurred.connect(self.preview_error)
+        sidebar=QFrame();sidebar.setObjectName('panel');sidebar.setFixedWidth(300); side=QVBoxLayout(sidebar);side.setContentsMargins(16,14,16,14);middle.addWidget(sidebar)
+        lab=QLabel('EXPORT');lab.setObjectName('section');side.addWidget(lab)
+        self.res=QComboBox();self.res.addItems(['1280 × 720','1920 × 1080','854 × 480','640 × 360','2560 × 1440','3840 × 2160','Custom']);side.addWidget(self.res)
+        dims=QHBoxLayout();self.width_box=self.spin(16,8192,1280,2);self.height_box=self.spin(16,8192,720,2);dims.addWidget(self.width_box);dims.addWidget(QLabel('×'));dims.addWidget(self.height_box);side.addLayout(dims)
+        self.res.currentTextChanged.connect(self.resolution);self.resolution(self.res.currentText())
+        self.fps=QComboBox();self.fps.addItems(['24','30','60','120']);self.fps.setCurrentText('60');self.field(side,'Frame rate',self.fps)
+        self.bitrate=self.spin(100,100000,3500,100);self.bitrate.setSuffix(' kb/s');self.field(side,'Video CBR',self.bitrate)
+        self.audio_rate=self.spin(32,512,128,16);self.audio_rate.setSuffix(' kb/s');self.field(side,'AAC audio',self.audio_rate)
+        self.encoder=QComboBox();self.encoder.addItems(['NVIDIA NVENC (H.264)','CPU (H.264)']);self.field(side,'Encoder',self.encoder)
+        self.preset=QComboBox();self.preset.addItems(['p1','p2','p3','p4','p5','p6','p7']);self.preset.setCurrentText('p4');self.field(side,'Speed / quality',self.preset)
+        self.estimate=QLabel();self.estimate.setWordWrap(True);side.addWidget(self.estimate);side.addStretch()
+        self.render=self.button('Render MP4',self.export);self.render.setObjectName('primary');side.addWidget(self.render)
+        self.progress=QProgressBar();self.progress.setRange(0,1000);self.progress.setValue(0);self.progress.hide();side.addWidget(self.progress)
+        self.cancel=self.button('Cancel render',self.cancel_export);self.cancel.hide();side.addWidget(self.cancel)
+        for w in [self.width_box,self.height_box,self.bitrate,self.audio_rate]:w.valueChanged.connect(self.update_info)
+        for w in [self.fps,self.encoder,self.preset]:w.currentTextChanged.connect(self.update_info)
+        transport=QHBoxLayout();self.play=self.button('▶ Play',self.toggle);transport.addWidget(self.play);self.clock=QLabel('00:00.000 / 00:00.000');transport.addWidget(self.clock);transport.addStretch();transport.addWidget(QLabel('Zoom'));zoom=QSlider(Qt.Orientation.Horizontal);zoom.setRange(15,240);zoom.setValue(90);zoom.setFixedWidth(125);transport.addWidget(zoom);root.addLayout(transport)
+        self.timeline=Timeline();self.timeline.seek.connect(self.queue_seek);self.timeline.selected.connect(self.select);self.timeline.edit.connect(self.apply_edit);self.timeline.files.connect(self.add_files);zoom.valueChanged.connect(self.zoom)
+        scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(self.timeline);scroll.setFixedHeight(135);root.addWidget(scroll);self.scroll=scroll
+        edit=QHBoxLayout();edit.addWidget(self.button('Slice [S]',self.slice));edit.addWidget(self.button('Delete clip',self.delete));edit.addWidget(self.button('Undo',self.do_undo));edit.addWidget(self.button('Redo',self.do_redo));edit.addStretch();self.info=QLabel('Drag edges to trim • drag clip body to reorder');edit.addWidget(self.info);root.addLayout(edit)
+        self.status=QLabel('Drop a video or click Add videos.');self.status.setWordWrap(True);root.addWidget(self.status)
+        for key,fn in [('S',self.slice),('Delete',self.delete),('Space',self.toggle),('Ctrl+Z',self.do_undo),('Ctrl+Y',self.do_redo),('Ctrl+O',self.add_dialog)]:
+            shortcut=QShortcut(QKeySequence(key),self);shortcut.activated.connect(fn)
+        self.update_info()
+    def button(self,text,fn):
+        b=QPushButton(text);b.clicked.connect(fn);return b
+    def spin(self,lo,hi,v,step):
+        b=QSpinBox();b.setRange(lo,hi);b.setSingleStep(step);b.setValue(v);return b
+    def field(self,layout,name,w):
+        row=QHBoxLayout();row.addWidget(QLabel(name));row.addStretch();row.addWidget(w);layout.addLayout(row)
+    def resolution(self,t):
+        custom=t=='Custom';self.width_box.setEnabled(custom);self.height_box.setEnabled(custom)
+        if not custom:
+            w,h=map(int,t.split(' × '));self.width_box.setValue(w);self.height_box.setValue(h)
+    def settings(self):
+        return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),'h264_nvenc' if self.encoder.currentIndex()==0 else 'libx264',self.preset.currentText())
+    def duration(self):return sum(c.length for c in self.clips)
+    def update_info(self,*_):
+        self.estimate.setText(f'Estimated output: {estimate_mb(self.clips,self.settings()):.1f} MB\nCBR target + audio; actual size may vary.'); self.render.setEnabled(bool(self.clips) and self.proc is None);self.preset.setEnabled(self.encoder.currentIndex()==0)
+        self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}') if hasattr(self,'clock') else None
+    def zoom(self,v):self.timeline.scale=v;self.timeline.resize_timeline();self.timeline.update()
+    def dragEnterEvent(self,e):
+        if e.mimeData().hasUrls():e.acceptProposedAction()
+    def dropEvent(self,e):self.add_files([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]);e.acceptProposedAction()
+    def add_dialog(self):
+        files,_=QFileDialog.getOpenFileNames(self,'Add videos','','Videos (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.ts *.mts *.wmv);;All files (*)');self.add_files(files)
+    def add_files(self,files):
+        new=[];errors=[]
+        for file in files:
+            try:new.append(probe(file))
+            except Exception as e:errors.append(f'{Path(file).name}: {e}')
+        if new:self.apply_edit(self.clips+new,len(self.clips));self.status.setText(f'Added {len(new)} clip(s).')
+        if errors:QMessageBox.warning(self,'Some files could not be opened','\n'.join(errors))
+    def snapshot(self):return (list(self.clips),self.index,self.head)
+    def apply_edit(self,clips,index):
+        self.undo.append(self.snapshot());self.redo.clear();self.restore((list(clips),index,min(self.head,sum(c.length for c in clips))))
+    def restore(self,state):
+        self.pause();self.clips,self.index,self.head=state; self.preview_index=-1;self.pending=None;self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
+    def do_undo(self):
+        if self.undo:self.redo.append(self.snapshot());self.restore(self.undo.pop())
+    def do_redo(self):
+        if self.redo:self.undo.append(self.snapshot());self.restore(self.redo.pop())
+    def select(self,i):self.index=i;self.timeline.index=i;self.timeline.update()
+    def slice(self):
+        try:clips,i=split_at(self.clips,self.head);self.apply_edit(clips,i);self.status.setText('Split at '+timecode(self.head))
+        except ValueError as e:self.status.setText(str(e))
+    def delete(self):
+        if 0<=self.index<len(self.clips):
+            out=list(self.clips);out.pop(self.index);self.apply_edit(out,min(self.index,len(out)-1))
+    def offset(self,i):return sum(c.length for c in self.clips[:i])
+    def locate(self,t):
+        for i,c in enumerate(self.clips):
+            base=self.offset(i)
+            if t<base+c.length or i==len(self.clips)-1:return i,min(c.end,c.start+max(0,t-base))
+        return -1,0
+    def draw_head(self,t):
+        old=int(12+self.timeline.playhead*self.timeline.scale)
+        self.head=max(0,min(t,self.duration()));self.timeline.playhead=self.head
+        new=int(12+self.head*self.timeline.scale)
+        self.timeline.update(old-6,20,13,93);self.timeline.update(new-6,20,13,93);self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}')
+    def queue_seek(self,t):
+        # Immediately update the playhead; decode only the most recent target.
+        if self.playing:self.pause()
+        self.draw_head(t);self.queued_seek=self.head
+        if not self.seek_timer.isActive():self.seek_timer.start()
+    def flush_seek(self):
+        if self.queued_seek is None:return
+        t=self.queued_seek;self.queued_seek=None;self.seek(t)
+    def seek(self,t):
+        self.seek_timer.stop();self.queued_seek=None
+        self.draw_head(t);i,pos=self.locate(self.head)
+        if i<0:self.player.stop();self.player.setSource(QUrl());return
+        self.load_preview(i,pos)
+    def load_preview(self,i,pos):
+        path=self.clips[i].path;url=QUrl.fromLocalFile(path);ms=round(pos*1000);self.preview_index=i
+        if self.player.source()!=url:
+            self.pending=(i,ms);self.player.setSource(url)
+        elif self.player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadingMedia,QMediaPlayer.MediaStatus.NoMedia):self.pending=(i,ms)
+        else:self.pending=None;self.seeking=True;self.player.setPosition(ms);self.seeking=False
+        if self.playing and self.pending is None:self.player.play()
+    def media_status(self,status):
+        if self.pending and status in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia):
+            i,ms=self.pending;self.pending=None
+            if i==self.preview_index:
+                self.seeking=True;self.player.setPosition(ms);self.seeking=False
+                if self.playing:self.player.play()
+        elif status==QMediaPlayer.MediaStatus.EndOfMedia and self.playing:self.next_clip()
+    def position_changed(self,ms):
+        if self.pending or self.seeking or not self.playing or not 0<=self.preview_index<len(self.clips):return
+        c=self.clips[self.preview_index];t=ms/1000
+        if t>=c.end-.005:self.next_clip()
+        elif t>=c.start-.05:self.draw_head(self.offset(self.preview_index)+max(0,t-c.start))
+    def next_clip(self):
+        i=self.preview_index+1
+        if i>=len(self.clips):self.pause();self.draw_head(self.duration());return
+        self.draw_head(self.offset(i));self.load_preview(i,self.clips[i].start)
+    def preview_error(self,err,message):
+        if err!=QMediaPlayer.Error.NoError:self.pause();self.status.setText('Preview unavailable for this codec. FFmpeg export can still work: '+message)
+    def toggle(self):
+        if self.playing:self.pause();return
+        if not self.clips:return
+        if self.head>=self.duration()-.001:self.seek(0)
+        self.playing=True;self.play.setText('❚❚ Pause');self.seek(self.head)
+    def pause(self):self.playing=False;self.player.pause();self.play.setText('▶ Play')
+    def save_project(self):
+        path,_=QFileDialog.getSaveFileName(self,'Save project','cut.dcut','Discord Cut (*.dcut)')
+        if path:
+            try:Path(path).write_text(json.dumps({'clips':[asdict(c) for c in self.clips],'settings':asdict(self.settings())},indent=2),encoding='utf-8');self.status.setText('Project saved.')
+            except Exception as e:QMessageBox.warning(self,'Save failed',str(e))
+    def open_project(self):
+        path,_=QFileDialog.getOpenFileName(self,'Open project','','Discord Cut (*.dcut)')
+        if not path:return
+        try:
+            data=json.loads(Path(path).read_text(encoding='utf-8'));clips=[]
+            for item in data['clips']:
+                c=probe(item['path']);clips.append(c.trim(float(item['start']),min(float(item['end']),c.duration)))
+            settings=ExportSettings(**data['settings']);settings.validate()
+            self.res.setCurrentText('Custom');self.width_box.setValue(settings.width);self.height_box.setValue(settings.height);self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.encoder.setCurrentIndex(0 if settings.encoder=='h264_nvenc' else 1);self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.seek(0)
+        except Exception as e:QMessageBox.warning(self,'Open failed',str(e))
+    def export(self):
+        if self.proc:return
+        self.pause();path,_=QFileDialog.getSaveFileName(self,'Render MP4','discord-cut.mp4','MP4 (*.mp4)')
+        if not path:return
+        if not path.lower().endswith('.mp4'):path+='.mp4'
+        try:
+            self.output=Path(path).resolve(); self.temp_output=self.output.with_name(self.output.stem+'.rendering.mp4')
+            if any(self.output==Path(c.path).resolve() or self.temp_output==Path(c.path).resolve() for c in self.clips):raise ValueError('Output would overwrite a source clip.')
+            if self.temp_output.exists():raise ValueError(f'Remove the existing incomplete file first: {self.temp_output.name}')
+            self.export_clips=list(self.clips);self.export_settings=self.settings()
+            self.gpu_direct=direct_gpu_eligible(self.export_clips,self.export_settings) and os.environ.get('DISCORD_CUT_GPU_DIRECT','1')!='0'
+            args=build_export(self.export_clips,self.export_settings,str(self.temp_output),direct_gpu=self.gpu_direct);exe=tool('ffmpeg');self.total=export_duration(self.export_clips,self.export_settings.fps)
+        except Exception as e:QMessageBox.warning(self,'Export setup failed',str(e));return
+        self.start_render(exe,args)
+    def start_render(self,exe,args):
+        self.proc=QProcess(self);self.log='';self.progress_buf='';self.cancelled=False;self.progress.setValue(0);self.progress.show();self.cancel.show();self.render.setEnabled(False);self.status.setText('Rendering with '+self.export_settings.encoder+(' • NVDEC → CUDA → NVENC' if self.gpu_direct else ' • standard filters')+'…')
+        self.proc.readyReadStandardOutput.connect(self.read_progress);self.proc.readyReadStandardError.connect(self.read_log);self.proc.finished.connect(self.finished);self.proc.errorOccurred.connect(self.process_error);self.proc.start(exe,args)
+    def read_progress(self):
+        if not self.proc:return
+        self.progress_buf+=bytes(self.proc.readAllStandardOutput()).decode('utf-8','replace');lines=self.progress_buf.split('\n');self.progress_buf=lines.pop()
+        for line in lines:
+            if line.startswith('out_time_us='):
+                try:self.progress.setValue(max(0,min(999,round(int(line.split('=',1)[1])/1e6/self.total*1000))))
+                except ValueError:pass
+    def read_log(self):
+        if self.proc:self.log=(self.log+bytes(self.proc.readAllStandardError()).decode('utf-8','replace'))[-18000:]
+    def process_error(self,error):
+        if error==QProcess.ProcessError.FailedToStart:self.log+='\n'+self.proc.errorString();self.finished(-1,QProcess.ExitStatus.CrashExit)
+    def cancel_export(self):
+        if self.proc:self.cancelled=True;self.proc.kill()
+    def finished(self,code,status):
+        if not self.proc:return
+        self.read_log();self.proc.deleteLater();self.proc=None;self.cancel.hide();self.update_info();success=code==0 and status==QProcess.ExitStatus.NormalExit and not self.cancelled
+        if success:
+            try:self.temp_output.replace(self.output);self.progress.setValue(1000);self.status.setText(f'Saved {self.output} ({self.output.stat().st_size/1e6:.1f} MB)');return
+            except OSError as e:self.log+=f'\nCould not move completed export: {e}';self.status.setText(f'Completed render remains at {self.temp_output}');QMessageBox.warning(self,'Output move failed',self.log);return
+        if self.temp_output and self.temp_output.exists():self.temp_output.unlink(missing_ok=True)
+        if self.gpu_direct and not self.cancelled:
+            # Keep NVENC: only fall back to standard decode/filters. Preserve
+            # the original edit/settings snapshot if the user edited meanwhile.
+            print('CUDA direct render failed; retrying standard NVENC path:',self.log,file=sys.stderr)
+            self.gpu_direct=False
+            try:
+                args=build_export(self.export_clips,self.export_settings,str(self.temp_output));self.start_render(tool('ffmpeg'),args);return
+            except Exception as e:self.log+=str(e)
+        self.progress.hide();self.status.setText('Render cancelled.' if self.cancelled else 'Render failed. See FFmpeg details.')
+        if not self.cancelled:QMessageBox.warning(self,'Render failed',self.log or 'FFmpeg returned an error.')
+    def closeEvent(self,e):
+        if self.proc:
+            if QMessageBox.question(self,'Render running','Cancel the current render and exit?')!=QMessageBox.StandardButton.Yes:e.ignore();return
+            self.cancel_export();self.proc.waitForFinished(3000) if self.proc else None
+        e.accept()
+
+
+STYLE='''QWidget{background:#1d222c;color:#e7edf5;font:10pt "Segoe UI"} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QWidget{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QPushButton#primary{background:#63d7ad;color:#112a25;font-weight:bold;border:0;padding:12px} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
+if __name__=='__main__':
+    app=QApplication(sys.argv);app.setStyle('Fusion');app.setStyleSheet(STYLE);window=Editor();window.show();window.add_files(sys.argv[1:]) if len(sys.argv)>1 else None;sys.exit(app.exec())

@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+bin/*
+!bin/.gitkeep
+*.mp4
+*.mkv
+*.mov
+*.webm
+*.avi
+*.dcut
+*.log

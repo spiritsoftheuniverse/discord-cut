@@ -1,0 +1,179 @@
+"""FFmpeg probing and deterministic timeline export. No GUI dependency."""
+from __future__ import annotations
+from dataclasses import dataclass, replace
+from pathlib import Path
+import json
+import math
+import os
+import shutil
+import subprocess
+from functools import lru_cache
+
+
+@dataclass(frozen=True)
+class Clip:
+    path: str
+    duration: float
+    start: float
+    end: float
+    has_audio: bool
+    width: int = 0
+    height: int = 0
+    codec: str = ""
+    pixel_format: str = ""
+    sar: str = ""
+    rotation: int = 0
+
+    @property
+    def length(self) -> float:
+        return self.end - self.start
+
+    @property
+    def name(self) -> str:
+        return Path(self.path).name
+
+    def trim(self, start: float, end: float) -> Clip:
+        if not (0 <= start < end <= self.duration + 1e-6):
+            raise ValueError('Invalid trim range')
+        return replace(self, start=start, end=end)
+
+
+def tool(name: str) -> str:
+    override = os.environ.get(name.upper())
+    local = Path(__file__).resolve().parent / 'bin' / (name + ('.exe' if os.name == 'nt' else ''))
+    found = override or (str(local) if local.is_file() else shutil.which(name))
+    if not found:
+        raise RuntimeError(f'{name} not found. Install FFmpeg or place its executables in bin/.')
+    return found
+
+
+def probe(path: str) -> Clip:
+    path = str(Path(path).resolve())
+    stat = Path(path).stat()
+    return _probe_cached(path, stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=128)
+def _probe_cached(path: str, size: int, mtime: int) -> Clip:
+    result = subprocess.run([tool('ffprobe'), '-v', 'error', '-show_streams', '-show_format',
+                             '-of', 'json', path], capture_output=True, text=True, encoding='utf-8', errors='replace',
+                            timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    if result.returncode:
+        raise ValueError(result.stderr.strip() or 'Unable to read media')
+    data = json.loads(result.stdout)
+    streams = data.get('streams', [])
+    video = next((s for s in streams if s.get('codec_type') == 'video' and not s.get('disposition', {}).get('attached_pic')), None)
+    if not video:
+        raise ValueError('No video stream')
+    def num(value):
+        try:
+            n = float(value)
+            return n if math.isfinite(n) and n > 0 else 0
+        except (TypeError, ValueError):
+            return 0
+    duration = num(video.get('duration')) or num(data.get('format', {}).get('duration'))
+    if not duration:
+        raise ValueError('No usable video duration')
+    return Clip(path, duration, 0, duration, any(s.get('codec_type') == 'audio' for s in streams),
+                int(video.get('width', 0)), int(video.get('height', 0)),
+                video.get('codec_name', ''), video.get('pix_fmt', ''),
+                video.get('sample_aspect_ratio', ''),
+                next((int(x.get('rotation', 0)) for x in video.get('side_data_list', []) if 'rotation' in x),
+                     int(video.get('tags', {}).get('rotate', 0))))
+
+
+@dataclass(frozen=True)
+class ExportSettings:
+    width: int = 1280
+    height: int = 720
+    fps: int = 60
+    bitrate: int = 3500  # kb/s video, decimal
+    audio: int = 128
+    encoder: str = 'h264_nvenc'
+    preset: str = 'p4'
+
+    def validate(self):
+        if not (16 <= self.width <= 8192 and 16 <= self.height <= 8192 and self.width % 2 == 0 and self.height % 2 == 0):
+            raise ValueError('Resolution must use even dimensions from 16 to 8192.')
+        if not (1 <= self.fps <= 120 and 100 <= self.bitrate <= 100000 and 32 <= self.audio <= 512):
+            raise ValueError('Invalid frame rate or bitrate.')
+        if self.encoder not in ('h264_nvenc', 'libx264') or self.preset not in ('p1','p2','p3','p4','p5','p6','p7'):
+            raise ValueError('Invalid encoder/preset.')
+
+
+def export_duration(clips: list[Clip], fps: int) -> float:
+    return sum(max(1, round(c.length * fps)) for c in clips) / fps
+
+
+def estimate_mb(clips: list[Clip], settings: ExportSettings) -> float:
+    return export_duration(clips, settings.fps) * (settings.bitrate + settings.audio) / 8000
+
+
+def split_at(clips: list[Clip], seconds: float, minimum: float = .025) -> tuple[list[Clip], int]:
+    offset = 0.0
+    for i, c in enumerate(clips):
+        local = seconds - offset
+        if minimum <= local <= c.length - minimum:
+            at = c.start + local
+            return clips[:i] + [c.trim(c.start, at), c.trim(at, c.end)] + clips[i+1:], i+1
+        offset += c.length
+    raise ValueError('Place the playhead inside a clip, away from its edges.')
+
+
+def direct_gpu_eligible(clips: list[Clip], s: ExportSettings) -> bool:
+    # First conservative no-readback lane. 8-bit 4:2:0 NVDEC sources,
+    # square pixels, no rotation/letterboxing, single input context.
+    if s.encoder != 'h264_nvenc' or len(clips) != 1:
+        return False
+    c = clips[0]
+    return (c.codec in ('h264', 'hevc', 'av1', 'vp9') and
+            c.pixel_format in ('yuv420p', 'nv12') and c.sar in ('1:1',) and
+            c.rotation == 0 and c.width > 0 and c.height > 0 and
+            c.width * s.height == c.height * s.width)
+
+
+def build_export(clips: list[Clip], s: ExportSettings, output: str, *, direct_gpu: bool = False) -> list[str]:
+    s.validate()
+    if not clips:
+        raise ValueError('Add at least one clip.')
+    target = Path(output).resolve()
+    if any(target == Path(c.path).resolve() for c in clips):
+        raise ValueError('Choose an output different from every source file.')
+    args = ['-hide_banner', '-nostdin', '-y', '-loglevel', 'warning', '-progress', 'pipe:1', '-nostats']
+    direct_gpu = direct_gpu and direct_gpu_eligible(clips, s)
+    if direct_gpu:
+        args += ['-init_hw_device', 'cuda=gpu:0', '-filter_hw_device', 'gpu']
+    filters = []
+    links = []
+    for i, c in enumerate(clips):
+        if not math.isfinite(c.length) or c.length <= 0 or c.start < 0 or c.end > c.duration + 1e-6:
+            raise ValueError('Invalid clip range')
+        # Accurate input-side seek while transcoding. Only decode the selected range.
+        n = max(1, round(c.length * s.fps))
+        d = n / s.fps
+        if direct_gpu:
+            args += ['-hwaccel', 'cuda', '-hwaccel_device', 'gpu', '-hwaccel_output_format', 'cuda']
+        args += ['-ss', f'{c.start:.9f}', '-t', f'{c.length:.9f}', '-i', c.path]
+        resize = (f'scale_cuda={s.width}:{s.height}:format=nv12:passthrough=0,setsar=1,fps={s.fps}' if direct_gpu else
+                  f'scale={s.width}:{s.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
+                  f'pad={s.width}:{s.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={s.fps},format=yuv420p')
+        filters.append(f'[{i}:v:0]setpts=PTS-STARTPTS,{resize},'
+                       f'tpad=stop_mode=clone:stop_duration=1,trim=end_frame={n},setpts=N/({s.fps}*TB)[v{i}]')
+        if c.has_audio:
+            filters.append(f'[{i}:a:0]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,'
+                           f'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,apad,atrim=duration={d:.9f},asetpts=PTS-STARTPTS[a{i}]')
+        else:
+            filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={d:.9f},asetpts=PTS-STARTPTS[a{i}]')
+        links.append(f'[v{i}][a{i}]')
+    if len(clips)>1:
+        filters.append(''.join(links) + f'concat=n={len(clips)}:v=1:a=1[v][a]')
+    args += ['-filter_complex_threads', '2', '-filter_complex', ';'.join(filters), '-map', '[v0]' if len(clips)==1 else '[v]', '-map', '[a0]' if len(clips)==1 else '[a]',
+             '-c:v', s.encoder]
+    if s.encoder == 'h264_nvenc':
+        args += ['-preset', s.preset, '-tune', 'hq', '-rc', 'cbr', '-multipass', 'disabled']
+    else:
+        args += ['-preset', 'veryfast', '-x264-params', 'nal-hrd=cbr:force-cfr=1']
+    args += ['-b:v', f'{s.bitrate}k', '-minrate', f'{s.bitrate}k', '-maxrate', f'{s.bitrate}k', '-bufsize', f'{s.bitrate*2}k',
+             *([] if direct_gpu else ['-pix_fmt', 'yuv420p']), '-c:a', 'aac', '-b:a', f'{s.audio}k', '-ar', '48000', '-ac', '2',
+             '-movflags', '+faststart', '-f', 'mp4', str(target)]
+    return args

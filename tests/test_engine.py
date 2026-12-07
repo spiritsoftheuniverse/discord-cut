@@ -1,0 +1,50 @@
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, estimate_mb, export_duration, probe, split_at, tool
+
+class EngineTests(unittest.TestCase):
+    def test_cut(self):
+        clip=Clip('a.mp4',10,0,10,True)
+        clips,i=split_at([clip],3)
+        self.assertEqual(i,1);self.assertEqual([(c.start,c.end) for c in clips],[(0,3),(3,10)])
+        self.assertAlmostEqual(estimate_mb(clips,ExportSettings()),4.535)
+    def test_nvenc_args(self):
+        a=build_export([Clip('source.mp4',10,2,4,True)],ExportSettings(), 'output.mp4')
+        for k,v in [('-c:v','h264_nvenc'),('-rc','cbr'),('-b:v','3500k'),('-maxrate','3500k'),('-minrate','3500k'),('-bufsize','7000k')]:self.assertEqual(a[a.index(k)+1],v)
+        self.assertIn('scale=1280:720',a[a.index('-filter_complex')+1])
+    def test_gpu_direct(self):
+        c=Clip('capture.mp4',10,2,4,True,1920,1080,'h264','yuv420p','1:1')
+        s=ExportSettings()
+        self.assertTrue(direct_gpu_eligible([c],s))
+        a=build_export([c],s,'output.mp4',direct_gpu=True)
+        graph=a[a.index('-filter_complex')+1]
+        self.assertEqual(a[a.index('-hwaccel_output_format')+1],'cuda')
+        self.assertIn('scale_cuda=1280:720:format=nv12',graph)
+        self.assertNotIn('hwdownload',graph);self.assertNotIn('concat=',graph)
+        self.assertNotIn('-pix_fmt',a)
+        for clips in ([c,c],[Clip('portrait.mp4',10,2,4,True,1080,1920,'h264','yuv420p','1:1')]):
+            self.assertFalse(direct_gpu_eligible(clips,s))
+            self.assertNotIn('-hwaccel',build_export(clips,s,'output.mp4',direct_gpu=True))
+    def test_concat_mixed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);first=root/'first.mp4';second=root/'second.mp4';out=root/'out.mp4'
+            ff=tool('ffmpeg')
+            def run(args):
+                r=subprocess.run([ff,'-hide_banner','-loglevel','error','-y',*args],capture_output=True,text=True)
+                self.assertEqual(r.returncode,0,r.stderr)
+            run(['-f','lavfi','-i','testsrc2=size=320x180:rate=30:duration=2','-f','lavfi','-i','sine=frequency=440:duration=2','-c:v','libx264','-c:a','aac',str(first)])
+            run(['-f','lavfi','-i','color=blue:size=160x240:rate=24:duration=2','-c:v','libx264',str(second)])
+            a,b=probe(str(first)),probe(str(second));self.assertTrue(a.has_audio);self.assertFalse(b.has_audio)
+            clips=[a.trim(.25,1.25),b.trim(.5,1.5),a.trim(1.5,1.75)]
+            s=ExportSettings(320,180,30,500,96,'libx264');args=build_export(clips,s,str(out))
+            r=subprocess.run([ff,*args],capture_output=True,text=True);self.assertEqual(r.returncode,0,r.stderr)
+            meta=json.loads(subprocess.check_output([tool('ffprobe'),'-v','error','-show_streams','-show_format','-of','json',str(out)]));v=next(x for x in meta['streams'] if x['codec_type']=='video');self.assertEqual((v['width'],v['height']),(320,180));self.assertEqual(v['r_frame_rate'],'30/1');self.assertTrue(any(x['codec_type']=='audio' for x in meta['streams']));self.assertAlmostEqual(float(meta['format']['duration']),export_duration(clips,30),delta=.08)
+            self.assertEqual(int(v['nb_frames']),round(export_duration(clips,30)*30))
+            # Single input bypasses concat without changing duration or A/V.
+            single=root/'single.mp4'
+            run(build_export([a.trim(.25,1.25)],s,str(single)))
+            self.assertAlmostEqual(probe(str(single)).duration,1,delta=.04)
+if __name__=='__main__':unittest.main()
