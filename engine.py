@@ -177,6 +177,45 @@ def split_at(clips: list[Clip], seconds: float, minimum: float = .025) -> tuple[
     raise ValueError('Place the playhead inside a clip, away from its edges.')
 
 
+def cut_clip(clips: list[Clip], index: int, head: float) -> tuple[list[Clip], Clip, int, float]:
+    """Ripple-cut a selected clip and keep the playhead on the same material."""
+    if not 0 <= index < len(clips):
+        raise ValueError('Select a clip to cut.')
+    item = clips[index]
+    start = sum(c.length for c in clips[:index])
+    end = start + item.length
+    out = clips[:index] + clips[index+1:]
+    if head >= end:
+        head -= item.length
+    elif head >= start:
+        head = start
+    head = max(0., min(head, sum(c.length for c in out)))
+    return out, item, min(index, len(out)-1), head
+
+
+def paste_clip(clips: list[Clip], item: Clip, seconds: float) -> tuple[list[Clip], int, float]:
+    """Insert a clip at the timeline playhead; split only an interior target.
+
+    The returned position is the actual insertion time. A tiny tolerance
+    handles floating-point boundary arithmetic without creating empty clips.
+    """
+    if not math.isfinite(seconds) or not math.isfinite(item.length) or item.length <= 0:
+        raise ValueError('Invalid paste position or clip.')
+    total = sum(c.length for c in clips)
+    at = max(0., min(seconds, total))
+    offset = 0.
+    epsilon = 1e-6
+    for i, c in enumerate(clips):
+        end = offset + c.length
+        if at <= offset + epsilon:
+            return clips[:i] + [item] + clips[i:], i, offset
+        if at < end - epsilon:
+            local = c.start + (at - offset)
+            return clips[:i] + [c.trim(c.start, local), item, c.trim(local, c.end)] + clips[i+1:], i+1, at
+        offset = end
+    return clips + [item], len(clips), total
+
+
 def direct_gpu_eligible(clips: list[Clip], s: ExportSettings) -> bool:
     # First conservative no-readback lane. 8-bit 4:2:0 NVDEC sources,
     # square pixels, no rotation/letterboxing, single input context.
