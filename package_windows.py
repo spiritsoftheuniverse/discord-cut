@@ -27,7 +27,7 @@ def main():
     subprocess.run([sys.executable,'-m','PyInstaller','--noconfirm','--windowed',
                     '--onedir','--name','QuickClipEditor','--icon',str(icon),
                     '--distpath',str(ROOT/'dist'),'--workpath',str(BUILD/'work'),
-                    '--specpath',str(BUILD),str(ROOT/'app.py')],cwd=ROOT,check=True)
+                    '--specpath',str(BUILD),'--add-data',str(ROOT/'ui')+':ui',str(ROOT/'app.py')],cwd=ROOT,check=True)
     if not (OUT/'QuickClipEditor.exe').is_file():
         raise RuntimeError('Packager did not produce QuickClipEditor.exe')
     if not list(OUT.rglob('qwindows.dll')):
