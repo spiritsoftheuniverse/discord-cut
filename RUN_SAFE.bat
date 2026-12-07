@@ -1,0 +1,7 @@
+@echo off
+setlocal
+set "DISCORD_CUT_SAFE_PREVIEW=1"
+set "QT_FFMPEG_DECODING_HW_DEVICE_TYPES=,"
+set "QT_DISABLE_HW_TEXTURES_CONVERSION=1"
+call "%~dp0RUN.bat" %*
+exit /b %ERRORLEVEL%
