@@ -31,6 +31,7 @@ This produces `dist/QuickClipEditor/QuickClipEditor.exe` with its Python, Qt and
 - Click or drag on the time ruler to scrub. Click a clip to select it. Space toggles playback; preview includes audio when supported by Qt Multimedia.
 - Press **S** or **Slice** to split at the playhead. Select an unwanted piece and press Delete.
 - Drag a clip's center to reorder. Drag its left/right edge to trim or extend within the original file. Use the zoom slider for precision.
+- Select a clip and press **Ctrl+X** (or **Cut**) to remove it and close the gap. Move the playhead, then press **Ctrl+V** (or **Paste**) to insert it. Pasting inside a clip splits it at the playhead; at a boundary, beginning or end it inserts directly. The inserted clip stays selected, and the clipboard can be pasted repeatedly. Cut and paste are individually undoable.
 - Ctrl+Z / Ctrl+Y undo or redo edits. Save/open `.dcut` projects (source paths and export settings, not media copies).
 - Choose an output resolution (including custom even dimensions), frame rate, video bitrate in kb/s, AAC bitrate, and NVIDIA speed/quality preset. Click **Render MP4**. Rendering runs as a cancellable background process inside the running application.
 
