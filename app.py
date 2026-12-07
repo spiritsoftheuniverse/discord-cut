@@ -126,6 +126,7 @@ class Timeline(QWidget):
 class PreviewFrame(QWidget):
     """Aspect-fit image with a non-destructive, normalized crop overlay."""
     crop_changed=Signal(object)
+    crop_started=Signal()
     def __init__(self):
         super().__init__();self.image=QImage();self.aspect=None;self.message='Drop a video to preview'
         self.crop=FULL_CROP;self.crop_edit=False;self.crop_drag=None
@@ -157,7 +158,7 @@ class PreviewFrame(QWidget):
         if self.crop_edit and e.button()==Qt.MouseButton.LeftButton:
             mode=self.handle_at(e.position())
             if mode:
-                self.crop_drag=(mode,e.position(),self.crop);e.accept();return
+                self.crop_started.emit();self.crop_drag=(mode,e.position(),self.crop);e.accept();return
         super().mousePressEvent(e)
     def mouseMoveEvent(self,e):
         if not self.crop_edit:return
@@ -278,7 +279,7 @@ class Editor(QMainWindow):
         root.addLayout(bar)
         middle=QHBoxLayout();root.addLayout(middle,1)
         self.preview=QStackedWidget();self.preview.setMinimumSize(400,220);self.preview.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding);middle.addWidget(self.preview,1)
-        self.still=PreviewFrame();self.still.crop_changed.connect(self.change_crop);self.video=QVideoWidget();self.preview.addWidget(self.still);self.preview.addWidget(self.video)
+        self.still=PreviewFrame();self.still.crop_changed.connect(self.change_crop);self.still.crop_started.connect(self.pause);self.video=QVideoWidget();self.preview.addWidget(self.still);self.preview.addWidget(self.video)
         self.player=QMediaPlayer(self);self.audio=QAudioOutput(self);self.audio.setVolume(.65);self.player.setAudioOutput(self.audio)
         self.safe_preview=os.environ.get('DISCORD_CUT_SAFE_PREVIEW','0')=='1'
         if self.safe_preview:
@@ -289,6 +290,11 @@ class Editor(QMainWindow):
         self.first_frame_timer=QTimer(self);self.first_frame_timer.setSingleShot(True);self.first_frame_timer.timeout.connect(self.prime_preview)
         self.prime_timeout.setSingleShot(True);self.prime_timeout.timeout.connect(self.finish_prime)
         self.sink.videoFrameChanged.connect(self.preview_frame)
+        # A separate sink guarantees frames when the native video widget
+        # is hidden behind the crop overlay. No readback on normal playback.
+        self.crop_sink=QVideoSink(self)
+        self.crop_sink.videoFrameChanged.connect(self.preview_frame)
+        self.crop_sink_active=False
         self.still_decoder=StillDecoder(self,self.show_still,self.still_error)
         self.preview.setCurrentWidget(self.still)
         # Still decoder only handles paused scrubbing. Playback continues
@@ -599,6 +605,11 @@ class Editor(QMainWindow):
         self.load_preview(i,pos)
         if not self.playing and self.still.image.isNull():self.first_frame_timer.start(500)
     def load_preview(self,i,pos):
+        want_crop_sink=not self.safe_preview and (self.crop!=FULL_CROP or self.crop_button.isChecked())
+        if want_crop_sink!=self.crop_sink_active:
+            self.crop_sink_active=want_crop_sink
+            if want_crop_sink:self.player.setVideoSink(self.crop_sink)
+            else:self.player.setVideoOutput(self.video)
         path=self.clips[i].path;url=QUrl.fromLocalFile(path);ms=round(pos*1000);self.preview_index=i
         if self.player.source()!=url:
             self.pending=(i,ms);self.player.setSource(url)
