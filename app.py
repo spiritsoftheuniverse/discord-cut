@@ -2,6 +2,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
 from dataclasses import asdict
 from pathlib import Path
 # Keep video playback independent of FFmpeg export's CUDA context.
@@ -14,7 +15,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
     QFrame, QSizePolicy, QStackedWidget)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
-from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, tool
+from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, tool, ENCODERS, detect_encoders
 from scrub_cache import ScrubCache
 
 
@@ -183,6 +184,7 @@ class StillDecoder:
 
 
 class Editor(QMainWindow):
+    encoders_ready=Signal(object,object)
     def __init__(self):
         super().__init__(); self.setWindowTitle(APP_NAME);self.setWindowIcon(QApplication.windowIcon()); self.resize(1200,760); self.setAcceptDrops(True)
         self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[]; self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
@@ -221,7 +223,9 @@ class Editor(QMainWindow):
         self.fps=QComboBox();self.fps.addItems(['24','30','60','120']);self.fps.setCurrentText('60');self.field(side,'Frame rate',self.fps)
         self.bitrate=self.spin(100,100000,3500,100);self.bitrate.setSuffix(' kb/s');self.field(side,'Video CBR',self.bitrate)
         self.audio_rate=self.spin(32,512,128,16);self.audio_rate.setSuffix(' kb/s');self.field(side,'AAC audio',self.audio_rate)
-        self.encoder=QComboBox();self.encoder.addItems(['NVIDIA NVENC (H.264)','CPU (H.264)']);self.field(side,'Encoder',self.encoder)
+        self.encoder=QComboBox();self.encoder.addItem('Detecting encoders…',None);self.encoder.setEnabled(False)
+        self.encoder_checked=False;self.requested_encoder=None
+        self.field(side,'Encoder',self.encoder)
         self.preset=QComboBox();self.preset.addItems(['p1','p2','p3','p4','p5','p6','p7']);self.preset.setCurrentText('p4');self.field(side,'Speed / quality',self.preset)
         self.estimate=QLabel();self.estimate.setWordWrap(True);side.addWidget(self.estimate);side.addStretch()
         self.render=self.button('Render MP4',self.export);self.render.setObjectName('primary');side.addWidget(self.render)
@@ -237,6 +241,22 @@ class Editor(QMainWindow):
         for key,fn in [('S',self.slice),('Delete',self.delete),('Space',self.toggle),('Ctrl+Z',self.do_undo),('Ctrl+Y',self.do_redo),('Ctrl+O',self.add_dialog)]:
             shortcut=QShortcut(QKeySequence(key),self);shortcut.activated.connect(fn)
         self.update_info()
+        self.encoders_ready.connect(self.apply_encoders)
+        threading.Thread(target=self.check_encoders,name='encoder-probe',daemon=True).start()
+    def check_encoders(self):
+        try:available,failed=detect_encoders()
+        except Exception as e:available,failed=[],{'FFmpeg':str(e)}
+        self.encoders_ready.emit(available,failed)
+    def apply_encoders(self,available,failed):
+        self.encoder.blockSignals(True);self.encoder.clear()
+        for name in available:self.encoder.addItem(ENCODERS[name]+' (H.264)',name)
+        if not available:self.encoder.addItem('No usable H.264 encoder',None)
+        if self.requested_encoder in available:self.encoder.setCurrentIndex(available.index(self.requested_encoder))
+        self.encoder.blockSignals(False);self.encoder_checked=True;self.encoder.setEnabled(bool(available))
+        self.encoder.setToolTip('\n'.join(f'{ENCODERS.get(k,k)}: {v}' for k,v in failed.items()) or 'All supported encoders passed their device tests.')
+        if not available:self.status.setText('No H.264 encoder could initialize. Check FFmpeg and GPU drivers.')
+        elif self.requested_encoder and self.requested_encoder not in available:self.status.setText('Saved encoder unavailable; selected '+self.encoder.currentText()+'.')
+        self.update_info()
     def button(self,text,fn):
         b=QPushButton(text);b.clicked.connect(fn);return b
     def spin(self,lo,hi,v,step):
@@ -248,10 +268,10 @@ class Editor(QMainWindow):
         if not custom:
             w,h=map(int,t.split(' × '));self.width_box.setValue(w);self.height_box.setValue(h)
     def settings(self):
-        return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),'h264_nvenc' if self.encoder.currentIndex()==0 else 'libx264',self.preset.currentText())
+        return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),self.encoder.currentData() or 'libx264',self.preset.currentText())
     def duration(self):return sum(c.length for c in self.clips)
     def update_info(self,*_):
-        self.estimate.setText(f'Estimated output: {estimate_mb(self.clips,self.settings()):.1f} MB\nCBR target + audio; actual size may vary.'); self.render.setEnabled(bool(self.clips) and self.proc is None);self.preset.setEnabled(self.encoder.currentIndex()==0)
+        self.estimate.setText(f'Estimated output: {estimate_mb(self.clips,self.settings()):.1f} MB\nCBR target + audio; actual size may vary.'); self.render.setEnabled(bool(self.clips) and self.proc is None and self.encoder_checked and self.encoder.currentData() is not None);self.preset.setEnabled(self.encoder.currentData()=='h264_nvenc')
         self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}') if hasattr(self,'clock') else None
     def zoom(self,v):self.timeline.scale=v;self.timeline.resize_timeline();self.timeline.update()
     def dragEnterEvent(self,e):
@@ -425,10 +445,10 @@ class Editor(QMainWindow):
             for item in data['clips']:
                 c=probe(item['path']);clips.append(c.trim(float(item['start']),min(float(item['end']),c.duration)))
             settings=ExportSettings(**data['settings']);settings.validate()
-            self.res.setCurrentText('Custom');self.width_box.setValue(settings.width);self.height_box.setValue(settings.height);self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.encoder.setCurrentIndex(0 if settings.encoder=='h264_nvenc' else 1);self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.seek(0)
+            self.res.setCurrentText('Custom');self.width_box.setValue(settings.width);self.height_box.setValue(settings.height);self.fps.setCurrentText(str(settings.fps));self.bitrate.setValue(settings.bitrate);self.audio_rate.setValue(settings.audio);self.requested_encoder=settings.encoder;idx=self.encoder.findData(settings.encoder);self.encoder.setCurrentIndex(idx) if idx>=0 else None;self.preset.setCurrentText(settings.preset);self.apply_edit(clips,0 if clips else -1);self.seek(0)
         except Exception as e:QMessageBox.warning(self,'Open failed',str(e))
     def export(self):
-        if self.proc:return
+        if self.proc or not self.encoder_checked or self.encoder.currentData() is None:return
         self.pause();path,_=QFileDialog.getSaveFileName(self,'Render MP4','quick-clip.mp4','MP4 (*.mp4)')
         if not path:return
         if not path.lower().endswith('.mp4'):path+='.mp4'
