@@ -4,12 +4,15 @@ import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
+# Keep video playback independent of FFmpeg export's CUDA context.
+# Qt documents this compatibility switch for broken hardware textures.
+os.environ.setdefault('QT_DISABLE_HW_TEXTURES_CONVERSION','1')
 from PySide6.QtCore import Qt, QUrl, QProcess, QRectF, Signal, QTimer
-from PySide6.QtGui import QColor, QPainter, QPen, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QPainter, QPen, QFont, QKeySequence, QShortcut, QImage
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QScrollArea, QComboBox, QSpinBox, QDoubleSpinBox, QSlider, QProgressBar,
-    QFrame, QSizePolicy)
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+    QFrame, QSizePolicy, QStackedWidget)
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from engine import Clip, ExportSettings, build_export, direct_gpu_eligible, export_duration, estimate_mb, probe, split_at, tool
 
@@ -95,19 +98,88 @@ class Timeline(QWidget):
         self.files.emit([u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]); e.acceptProposedAction()
 
 
+class PreviewFrame(QWidget):
+    """One retained, aspect-fit preview image; paint does not decode or copy."""
+    def __init__(self):
+        super().__init__();self.image=QImage();self.message='Drop a video to preview'
+    def set_image(self,image):
+        if not image.isNull():self.image=image;self.message='';self.update()
+    def clear(self,message='Drop a video to preview'):
+        self.image=QImage();self.message=message;self.update()
+    def paintEvent(self,event):
+        p=QPainter(self);p.fillRect(self.rect(),QColor('#10141a'))
+        if not self.image.isNull():
+            size=self.image.size().scaled(self.size(),Qt.AspectRatioMode.KeepAspectRatio)
+            target=QRectF((self.width()-size.width())/2,(self.height()-size.height())/2,size.width(),size.height())
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawImage(target,self.image)
+        elif self.message:
+            p.setPen(QColor('#aab8ca'));p.drawText(self.rect(),Qt.AlignmentFlag.AlignCenter,self.message)
+        p.end()
+
+
+class StillDecoder:
+    """At most one FFmpeg process. Superseded seeks cannot publish old frames."""
+    def __init__(self,owner,deliver,failed):
+        self.owner=owner;self.deliver=deliver;self.failed=failed
+        self.proc=None;self.wanted=None;self.running=None
+    def request(self,path,ms,duration):
+        job=(path,ms,duration)
+        self.wanted=job
+        if self.proc is None:self.start()
+        # Do not kill and respawn on every mouse event. The newest job wins.
+    def clear(self):
+        self.wanted=None
+        if self.proc:self.proc.kill()
+    def start(self):
+        if self.wanted is None or self.proc is not None:return
+        self.running=self.wanted
+        path,ms,duration=self.running
+        # Seek slightly inside the source at EOF. Preserve aspect ratio and
+        # cap the display frame before it ever crosses the process boundary.
+        t=max(0.,min(ms/1000,max(0.,duration-.05)))
+        try:exe=tool('ffmpeg')
+        except Exception as e:self.wanted=None;self.failed(str(e));return
+        p=QProcess(self.owner);self.proc=p
+        p.finished.connect(lambda code,status:self.done(p,code))
+        p.errorOccurred.connect(lambda error:self.done(p,-1) if error==QProcess.ProcessError.FailedToStart else None)
+        p.start(exe,['-hide_banner','-nostdin','-loglevel','error','-ss',f'{t:.6f}','-i',path,
+                     '-map','0:v:0','-an','-sn','-frames:v','1','-vf',
+                     'scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2',
+                     '-threads','1','-c:v','mjpeg','-q:v','3','-f','image2pipe','pipe:1'])
+    def done(self,p,code):
+        if p is not self.proc:return
+        data=bytes(p.readAllStandardOutput());error=bytes(p.readAllStandardError()).decode('utf-8','replace')
+        job=self.running;self.proc=None;self.running=None;p.deleteLater()
+        if job==self.wanted:
+            self.wanted=None
+            image=QImage.fromData(data)
+            if code==0 and not image.isNull():self.deliver(image)
+            else:self.failed(error.strip() or 'No preview frame returned.')
+        if self.wanted is not None:self.start()
+
+
 class Editor(QMainWindow):
     def __init__(self):
         super().__init__(); self.setWindowTitle('Discord Cut'); self.resize(1200,760); self.setAcceptDrops(True)
         self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[]; self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
-        central=QWidget(); self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
+        central=QWidget(); central.setObjectName('editorRoot');self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
         bar=QHBoxLayout(); title=QLabel('DISCORD CUT');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
         for label,fn in [('Add videos',self.add_dialog),('Open project',self.open_project),('Save project',self.save_project)]:bar.addWidget(self.button(label,fn))
         root.addLayout(bar)
         middle=QHBoxLayout();root.addLayout(middle,1)
-        self.video=QVideoWidget();self.video.setMinimumSize(400,220);self.video.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding);middle.addWidget(self.video,1)
-        self.player=QMediaPlayer(self);self.audio=QAudioOutput(self);self.audio.setVolume(.65);self.player.setAudioOutput(self.audio);self.player.setVideoOutput(self.video)
-        # QVideoWidget owns native texture presentation. Never call map(),
-        # toImage(), grab(), or build CPU thumbnails during playback.
+        self.preview=QStackedWidget();self.preview.setMinimumSize(400,220);self.preview.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding);middle.addWidget(self.preview,1)
+        self.still=PreviewFrame();self.video=QVideoWidget();self.preview.addWidget(self.still);self.preview.addWidget(self.video)
+        self.player=QMediaPlayer(self);self.audio=QAudioOutput(self);self.audio.setVolume(.65);self.player.setAudioOutput(self.audio)
+        self.safe_preview=os.environ.get('DISCORD_CUT_SAFE_PREVIEW','0')=='1'
+        if self.safe_preview:
+            self.sink=QVideoSink(self);self.player.setVideoSink(self.sink)
+            self.sink.videoFrameChanged.connect(self.software_frame)
+        else:self.player.setVideoOutput(self.video)
+        self.still_decoder=StillDecoder(self,self.still.set_image,self.still_error)
+        self.preview.setCurrentWidget(self.still)
+        # Still decoder only handles paused scrubbing. Playback continues
+        # through Qt's video surface unless explicit safe mode is selected.
         self.seek_timer=QTimer(self);self.seek_timer.setSingleShot(True);self.seek_timer.setInterval(33)
         self.seek_timer.timeout.connect(self.flush_seek);self.queued_seek=None
         self.player.positionChanged.connect(self.position_changed);self.player.mediaStatusChanged.connect(self.media_status);self.player.errorOccurred.connect(self.preview_error)
@@ -199,10 +271,20 @@ class Editor(QMainWindow):
     def flush_seek(self):
         if self.queued_seek is None:return
         t=self.queued_seek;self.queued_seek=None;self.seek(t)
+    def still_error(self,message):
+        if not self.playing:self.status.setText('Still preview: '+message[:250])
+    def software_frame(self,frame):
+        if self.playing and frame.isValid():self.still.set_image(frame.toImage())
+    def request_still(self,i,pos):
+        self.preview.setCurrentWidget(self.still)
+        c=self.clips[i]
+        self.still_decoder.request(c.path,round(pos*1000),c.duration)
     def seek(self,t):
         self.seek_timer.stop();self.queued_seek=None
         self.draw_head(t);i,pos=self.locate(self.head)
-        if i<0:self.player.stop();self.player.setSource(QUrl());return
+        if i<0:
+            self.still_decoder.clear();self.still.clear();self.preview.setCurrentWidget(self.still);self.player.stop();self.player.setSource(QUrl());return
+        if not self.playing:self.request_still(i,pos)
         self.load_preview(i,pos)
     def load_preview(self,i,pos):
         path=self.clips[i].path;url=QUrl.fromLocalFile(path);ms=round(pos*1000);self.preview_index=i
@@ -228,13 +310,18 @@ class Editor(QMainWindow):
         if i>=len(self.clips):self.pause();self.draw_head(self.duration());return
         self.draw_head(self.offset(i));self.load_preview(i,self.clips[i].start)
     def preview_error(self,err,message):
-        if err!=QMediaPlayer.Error.NoError:self.pause();self.status.setText('Preview unavailable for this codec. FFmpeg export can still work: '+message)
+        if err!=QMediaPlayer.Error.NoError:self.pause();self.status.setText('Playback error. Paused FFmpeg preview and export remain available: '+message)
     def toggle(self):
         if self.playing:self.pause();return
         if not self.clips:return
         if self.head>=self.duration()-.001:self.seek(0)
-        self.playing=True;self.play.setText('❚❚ Pause');self.seek(self.head)
-    def pause(self):self.playing=False;self.player.pause();self.play.setText('▶ Play')
+        self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
+        self.preview.setCurrentWidget(self.still if self.safe_preview else self.video);self.seek(self.head)
+    def pause(self):
+        was_playing=self.playing;self.playing=False;self.player.pause();self.play.setText('▶ Play')
+        if was_playing:
+            i,pos=self.locate(self.head)
+            if i>=0:self.request_still(i,pos)
     def save_project(self):
         path,_=QFileDialog.getSaveFileName(self,'Save project','cut.dcut','Discord Cut (*.dcut)')
         if path:
@@ -301,9 +388,11 @@ class Editor(QMainWindow):
         if self.proc:
             if QMessageBox.question(self,'Render running','Cancel the current render and exit?')!=QMessageBox.StandardButton.Yes:e.ignore();return
             self.cancel_export();self.proc.waitForFinished(3000) if self.proc else None
+        self.still_decoder.clear()
+        if self.still_decoder.proc:self.still_decoder.proc.waitForFinished(1000)
         e.accept()
 
 
-STYLE='''QWidget{background:#1d222c;color:#e7edf5;font:10pt "Segoe UI"} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QWidget{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QPushButton#primary{background:#63d7ad;color:#112a25;font-weight:bold;border:0;padding:12px} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
+STYLE='''QWidget{color:#e7edf5;font:10pt "Segoe UI"} QMainWindow,QWidget#editorRoot{background:#1d222c} QFrame#panel{background:#252d3a;border-radius:8px} QFrame#panel QWidget{background:transparent} QLabel#title{font-size:20pt;font-weight:700;color:#f0f5fc} QLabel#section{font-size:13pt;font-weight:700;color:#a9c2dc} QPushButton{background:#354253;border:1px solid #4b5a6d;border-radius:5px;padding:7px 12px} QPushButton:hover{background:#465b70} QPushButton:disabled{color:#6c7684} QPushButton#primary{background:#63d7ad;color:#112a25;font-weight:bold;border:0;padding:12px} QSpinBox,QComboBox{background:#161e29;border:1px solid #536177;border-radius:4px;padding:4px} QComboBox QAbstractItemView{background:#252d3a} QScrollArea{border:1px solid #394759} QProgressBar{border:1px solid #536177;border-radius:4px;text-align:center} QProgressBar::chunk{background:#63d7ad}'''
 if __name__=='__main__':
     app=QApplication(sys.argv);app.setStyle('Fusion');app.setStyleSheet(STYLE);window=Editor();window.show();window.add_files(sys.argv[1:]) if len(sys.argv)>1 else None;sys.exit(app.exec())
