@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import time
+from bisect import bisect_right
 from dataclasses import asdict
 from pathlib import Path
 # Keep video playback independent of FFmpeg export's CUDA context.
@@ -308,7 +309,7 @@ class Editor(QMainWindow):
     encoders_ready=Signal(object,object)
     def __init__(self):
         super().__init__(); self.setWindowTitle(APP_NAME);self.setWindowIcon(QApplication.windowIcon()); self.resize(1200,760); self.setAcceptDrops(True)
-        self.clips=[]; self.index=-1; self.head=0.; self.undo=[];self.redo=[];self.clipboard=None; self.crop=FULL_CROP; self.preferences=QSettings('QuickClipEditor','QuickClipEditor'); self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
+        self.clips=[]; self.timeline_offsets=[0.]; self.index=-1; self.head=0.; self.undo=[];self.redo=[];self.clipboard=None; self.crop=FULL_CROP; self.preferences=QSettings('QuickClipEditor','QuickClipEditor'); self.preview_index=-1; self.pending=None;self.playing=False;self.seeking=False;self.proc=None;self.log='';self.progress_buf='';self.output=None;self.temp_output=None;self.cancelled=False
         central=QWidget(); central.setObjectName('editorRoot');self.setCentralWidget(central);root=QVBoxLayout(central);root.setContentsMargins(18,14,18,14);root.setSpacing(12)
         bar=QHBoxLayout(); title=QLabel('QUICK CLIP EDITOR');title.setObjectName('title');bar.addWidget(title);bar.addStretch();
         for label,fn in [('Add videos',self.add_dialog),('Open project',self.open_project),('Save project',self.save_project)]:bar.addWidget(self.button(label,fn))
@@ -471,7 +472,7 @@ class Editor(QMainWindow):
         self.set_dimensions(w,h)
     def settings(self):
         return ExportSettings(self.width_box.value(),self.height_box.value(),int(self.fps.currentText()),self.bitrate.value(),self.audio_rate.value(),self.encoder.currentData() or 'libx264',self.preset.currentText(),self.crop)
-    def duration(self):return sum(c.length for c in self.clips)
+    def duration(self):return self.timeline_offsets[-1]
     def update_info(self,*_):
         self.estimate.setText(f'Estimated output: {estimate_mb(self.clips,self.settings()):.1f} MB\nCBR target + audio; actual size may vary.'); self.render.setEnabled(bool(self.clips) and self.proc is None and self.encoder_checked and self.encoder.currentData() is not None);self.preset.setEnabled(self.encoder.currentData()=='h264_nvenc')
         self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}') if hasattr(self,'clock') else None
@@ -500,7 +501,9 @@ class Editor(QMainWindow):
     def apply_edit(self,clips,index,head=None):
         self.undo.append(self.snapshot());self.redo.clear();self.restore((list(clips),index,max(0.,min(self.head if head is None else head,sum(c.length for c in clips)))))
     def restore(self,state):
-        self.pause();self.clips,self.index,self.head=state; self.preview_index=-1;self.pending=None;self.refresh_resolutions(initialize=not self.res_initialized and bool(self.clips));self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
+        self.pause();self.clips,self.index,self.head=state;self.timeline_offsets=[0.]
+        for clip in self.clips:self.timeline_offsets.append(self.timeline_offsets[-1]+clip.length)
+        self.preview_index=-1;self.pending=None;self.refresh_resolutions(initialize=not self.res_initialized and bool(self.clips));self.timeline.set_data(self.clips,self.index);self.seek(self.head);self.update_info()
     def do_undo(self):
         if self.undo:self.redo.append(self.snapshot());self.restore(self.undo.pop())
     def do_redo(self):
@@ -533,17 +536,20 @@ class Editor(QMainWindow):
     def delete(self):
         if 0<=self.index<len(self.clips):
             out=list(self.clips);out.pop(self.index);self.apply_edit(out,min(self.index,len(out)-1))
-    def offset(self,i):return sum(c.length for c in self.clips[:i])
+    def offset(self,i):return self.timeline_offsets[i]
     def locate(self,t):
-        for i,c in enumerate(self.clips):
-            base=self.offset(i)
-            if t<base+c.length or i==len(self.clips)-1:return i,min(c.end,c.start+max(0,t-base))
-        return -1,0
+        if not self.clips:return -1,0
+        i=max(0,min(len(self.clips)-1,bisect_right(self.timeline_offsets,t)-1))
+        c=self.clips[i]
+        return i,min(c.end,c.start+max(0,t-self.offset(i)))
     def draw_head(self,t):
         old=int(12+self.timeline.playhead*self.timeline.scale)
         self.head=max(0,min(t,self.duration()));self.timeline.playhead=self.head
         new=int(12+self.head*self.timeline.scale)
-        self.timeline.update(old-6,20,13,93);self.timeline.update(new-6,20,13,93);self.clock.setText(f'{timecode(self.head)} / {timecode(self.duration())}')
+        if old!=new:
+            self.timeline.update(old-6,20,13,93);self.timeline.update(new-6,20,13,93)
+        label=f'{timecode(self.head)} / {timecode(self.duration())}'
+        if self.clock.text()!=label:self.clock.setText(label)
     def preview_aspect(self):
         i,_=self.locate(self.head)
         if i<0:return None
@@ -650,7 +656,7 @@ class Editor(QMainWindow):
     def reset_playback_clock(self,ms):
         self.clock_ms=ms;self.clock_at=time.monotonic()
         self.clock_frame_at=0.;self.clock_frame_ms=None;self.eof_pending=False
-        self.seek_guard_until=self.clock_at+.15
+        self.seek_guard_until=self.clock_at+.75
         self.playback_goal=ms
     def set_player_position(self,ms):
         self.seeking=True;self.reset_playback_clock(ms)
@@ -695,7 +701,11 @@ class Editor(QMainWindow):
             self.clock_ms=pos;self.clock_at=now
         if self.playback_goal is not None:
             # Old decoded frames can still arrive just after a seek.
-            if now<self.seek_guard_until and abs(pos-self.playback_goal)>100:return
+            c=self.clips[self.preview_index]
+            if abs(pos-self.playback_goal)>100:
+                if now<self.seek_guard_until:return
+                if not c.start-.05<=pos/1000<=c.end+.05:
+                    self.pause();self.status.setText('Preview seek did not reach the selected clip. Try playing again.');return
             self.playback_goal=None
         state=self.player.playbackState()
         status=self.player.mediaStatus()
