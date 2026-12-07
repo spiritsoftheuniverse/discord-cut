@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import threading
+import time
 from dataclasses import asdict
 from pathlib import Path
 # Keep video playback independent of FFmpeg export's CUDA context.
@@ -227,6 +228,41 @@ class PreviewFrame(QWidget):
         p.end()
 
 
+class PlaybackOverlay(QWidget):
+    """Paint only the crop mask, never map or copy a decoded video frame."""
+    def __init__(self,parent):
+        super().__init__(parent);self.crop=FULL_CROP;self.aspect=16/9
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.hide()
+    def configure(self,crop,aspect):
+        self.crop=tuple(crop);self.aspect=aspect or 16/9
+        self.setVisible(self.crop!=FULL_CROP);self.raise_();self.update()
+    def paintEvent(self,event):
+        if self.crop==FULL_CROP:return
+        w=min(float(self.width()),self.height()*self.aspect);h=w/self.aspect
+        target=QRectF((self.width()-w)/2,(self.height()-h)/2,w,h)
+        l,t,r,b=self.crop
+        rect=QRectF(target.left()+l*w,target.top()+t*h,(r-l)*w,(b-t)*h)
+        p=QPainter(self);shade=QColor(0,0,0,155)
+        for area in (QRectF(target.left(),target.top(),w,rect.top()-target.top()),
+                     QRectF(target.left(),rect.bottom(),w,target.bottom()-rect.bottom()),
+                     QRectF(target.left(),rect.top(),rect.left()-target.left(),rect.height()),
+                     QRectF(rect.right(),rect.top(),target.right()-rect.right(),rect.height())):
+            if not area.isEmpty():p.fillRect(area,shade)
+        p.setPen(QPen(QColor('#4de3b0'),2));p.setBrush(Qt.BrushStyle.NoBrush);p.drawRect(rect);p.end()
+
+
+class PlaybackSurface(QWidget):
+    """Native Qt video output plus lightweight sibling crop overlay."""
+    def __init__(self):
+        super().__init__()
+        self.video=QVideoWidget(self);self.overlay=PlaybackOverlay(self)
+    def resizeEvent(self,event):
+        self.video.setGeometry(self.rect());self.overlay.setGeometry(self.rect());self.overlay.raise_()
+        super().resizeEvent(event)
+
+
 class StillDecoder:
     """At most one FFmpeg process. Superseded seeks cannot publish old frames."""
     def __init__(self,owner,deliver,failed):
@@ -279,7 +315,7 @@ class Editor(QMainWindow):
         root.addLayout(bar)
         middle=QHBoxLayout();root.addLayout(middle,1)
         self.preview=QStackedWidget();self.preview.setMinimumSize(400,220);self.preview.setSizePolicy(QSizePolicy.Policy.Expanding,QSizePolicy.Policy.Expanding);middle.addWidget(self.preview,1)
-        self.still=PreviewFrame();self.still.crop_changed.connect(self.change_crop);self.still.crop_started.connect(self.pause);self.video=QVideoWidget();self.preview.addWidget(self.still);self.preview.addWidget(self.video)
+        self.still=PreviewFrame();self.still.crop_changed.connect(self.change_crop);self.still.crop_started.connect(self.pause);self.playback_surface=PlaybackSurface();self.video=self.playback_surface.video;self.preview.addWidget(self.still);self.preview.addWidget(self.playback_surface)
         self.player=QMediaPlayer(self);self.audio=QAudioOutput(self);self.audio.setVolume(.65);self.player.setAudioOutput(self.audio)
         self.safe_preview=os.environ.get('DISCORD_CUT_SAFE_PREVIEW','0')=='1'
         if self.safe_preview:
@@ -290,11 +326,6 @@ class Editor(QMainWindow):
         self.first_frame_timer=QTimer(self);self.first_frame_timer.setSingleShot(True);self.first_frame_timer.timeout.connect(self.prime_preview)
         self.prime_timeout.setSingleShot(True);self.prime_timeout.timeout.connect(self.finish_prime)
         self.sink.videoFrameChanged.connect(self.preview_frame)
-        # A separate sink guarantees frames when the native video widget
-        # is hidden behind the crop overlay. No readback on normal playback.
-        self.crop_sink=QVideoSink(self)
-        self.crop_sink.videoFrameChanged.connect(self.preview_frame)
-        self.crop_sink_active=False
         self.still_decoder=StillDecoder(self,self.show_still,self.still_error)
         self.preview.setCurrentWidget(self.still)
         # Still decoder only handles paused scrubbing. Playback continues
@@ -305,6 +336,8 @@ class Editor(QMainWindow):
         self.seek_timer=QTimer(self);self.seek_timer.setSingleShot(True);self.seek_timer.setInterval(16)
         self.seek_timer.timeout.connect(self.flush_seek);self.queued_seek=None
         self.player.positionChanged.connect(self.position_changed);self.player.mediaStatusChanged.connect(self.media_status);self.player.errorOccurred.connect(self.preview_error)
+        self.playback_timer=QTimer(self);self.playback_timer.setTimerType(Qt.TimerType.PreciseTimer);self.playback_timer.setInterval(16);self.playback_timer.timeout.connect(self.playback_tick)
+        self.clock_ms=0;self.clock_at=time.monotonic();self.clock_frame_at=0.;self.clock_frame_ms=None;self.eof_pending=False;self.seek_guard_until=0.;self.playback_goal=None
         sidebar=QFrame();sidebar.setObjectName('panel');sidebar.setFixedWidth(300); side=QVBoxLayout(sidebar);side.setContentsMargins(16,14,16,14);middle.addWidget(sidebar)
         lab=QLabel('EXPORT');lab.setObjectName('section');side.addWidget(lab)
         crop_row=QHBoxLayout()
@@ -402,6 +435,7 @@ class Editor(QMainWindow):
         self.crop_button.setText('Hide handles' if editing else 'Crop video')
     def change_crop(self,crop):
         self.crop=validate_crop(crop);self.still.set_crop(self.crop)
+        self.playback_surface.overlay.configure(self.crop,self.preview_aspect())
         self.refresh_resolutions(adapt=True);self.update_info()
     def reset_crop(self):
         self.change_crop(FULL_CROP)
@@ -584,8 +618,17 @@ class Editor(QMainWindow):
         if self.priming and not self.playing:
             image=frame.toImage()
             if not image.isNull():self.show_still(image)
-        elif self.playing and (self.safe_preview or self.crop!=FULL_CROP or self.crop_button.isChecked()):
-            self.still.set_image(frame.toImage(),self.preview_aspect())
+        elif self.playing and self.pending is None and not self.seeking:
+            # Native frames never become QImages. Keep their timestamp
+            # only as a pacing hint, and never trust a stale post-seek PTS.
+            pts=frame.startTime()
+            pos=self.player.position()
+            if pts>=0 and abs(pts/1000-pos)<=250:
+                self.clock_frame_ms=pts/1000
+                self.clock_frame_at=time.monotonic()
+            if self.safe_preview:
+                image=frame.toImage()
+                if not image.isNull():self.still.set_image(image,self.preview_aspect())
     def request_still(self,i,pos):
         self.preview.setCurrentWidget(self.still)
         c=self.clips[i]
@@ -604,45 +647,104 @@ class Editor(QMainWindow):
             self.request_still(i,pos)
         self.load_preview(i,pos)
         if not self.playing and self.still.image.isNull():self.first_frame_timer.start(500)
+    def reset_playback_clock(self,ms):
+        self.clock_ms=ms;self.clock_at=time.monotonic()
+        self.clock_frame_at=0.;self.clock_frame_ms=None;self.eof_pending=False
+        self.seek_guard_until=self.clock_at+.15
+        self.playback_goal=ms
+    def set_player_position(self,ms):
+        self.seeking=True;self.reset_playback_clock(ms)
+        try:
+            # Resume an already parked decoder without another seek.
+            if abs(self.player.position()-ms)>1 or self.player.mediaStatus()==QMediaPlayer.MediaStatus.EndOfMedia:
+                self.player.setPosition(ms)
+        finally:self.seeking=False
     def load_preview(self,i,pos):
-        want_crop_sink=not self.safe_preview and (self.crop!=FULL_CROP or self.crop_button.isChecked())
-        if want_crop_sink!=self.crop_sink_active:
-            self.crop_sink_active=want_crop_sink
-            if want_crop_sink:self.player.setVideoSink(self.crop_sink)
-            else:self.player.setVideoOutput(self.video)
-        path=self.clips[i].path;url=QUrl.fromLocalFile(path);ms=round(pos*1000);self.preview_index=i
+        c=self.clips[i];url=QUrl.fromLocalFile(c.path)
+        # Never request the exclusive end timestamp for a nonempty clip.
+        ms=max(round(c.start*1000),min(round(pos*1000),max(0,round(c.end*1000)-1)))
+        self.preview_index=i
+        self.playback_surface.overlay.configure(self.crop,self.preview_aspect())
+        self.reset_playback_clock(ms)
         if self.player.source()!=url:
-            self.pending=(i,ms);self.player.setSource(url)
-        elif self.player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadingMedia,QMediaPlayer.MediaStatus.NoMedia):self.pending=(i,ms)
-        else:self.pending=None;self.seeking=True;self.player.setPosition(ms);self.seeking=False
+            self.pending=(i,ms);self.player.pause();self.player.setSource(url)
+        elif self.player.mediaStatus() in (QMediaPlayer.MediaStatus.LoadingMedia,QMediaPlayer.MediaStatus.NoMedia):
+            self.pending=(i,ms)
+        else:
+            self.pending=None
+            if self.playing and abs(self.player.position()-ms)>1:self.player.pause()
+            self.set_player_position(ms)
         if self.playing and self.pending is None:self.player.play()
     def media_status(self,status):
         if self.pending and status in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia):
             i,ms=self.pending;self.pending=None
             if i==self.preview_index:
-                self.seeking=True;self.player.setPosition(ms);self.seeking=False
+                self.set_player_position(ms)
                 if self.playing or self.priming:self.player.play()
-        elif status==QMediaPlayer.MediaStatus.EndOfMedia and self.playing:self.next_clip()
+        elif status==QMediaPlayer.MediaStatus.EndOfMedia and self.playing and self.pending is None:
+            # Only the timer advances the timeline. Avoid double transitions
+            # caused by a terminal positionChanged followed by EndOfMedia.
+            self.eof_pending=True
     def position_changed(self,ms):
-        if self.pending or self.seeking or not self.playing or not 0<=self.preview_index<len(self.clips):return
-        c=self.clips[self.preview_index];t=ms/1000
-        if t>=c.end-.005:self.next_clip()
-        elif t>=c.start-.05:self.draw_head(self.offset(self.preview_index)+max(0,t-c.start))
-    def next_clip(self):
-        i=self.preview_index+1
-        if i>=len(self.clips):self.pause();self.draw_head(self.duration());return
-        self.draw_head(self.offset(i));self.load_preview(i,self.clips[i].start)
+        if self.pending or self.seeking or not self.playing:return
+        self.clock_ms=ms;self.clock_at=time.monotonic()
+    def playback_tick(self):
+        if not self.playing or self.pending or self.seeking or not 0<=self.preview_index<len(self.clips):return
+        now=time.monotonic();pos=self.player.position()
+        if pos!=self.clock_ms:
+            self.clock_ms=pos;self.clock_at=now
+        if self.playback_goal is not None:
+            # Old decoded frames can still arrive just after a seek.
+            if now<self.seek_guard_until and abs(pos-self.playback_goal)>100:return
+            self.playback_goal=None
+        state=self.player.playbackState()
+        status=self.player.mediaStatus()
+        ended=self.eof_pending and status==QMediaPlayer.MediaStatus.EndOfMedia
+        if not ended and state!=QMediaPlayer.PlaybackState.PlayingState:return
+        t=pos/1000
+        c=self.clips[self.preview_index]
+        # The video PTS may be newer than Qt's coarse position signal.
+        # Use it only while frames are actively arriving and near the
+        # current media clock. Never use interpolation to trigger a cut.
+        if self.clock_frame_ms is not None and now-self.clock_frame_at<.12 and abs(self.clock_frame_ms-pos)<250:
+            t=max(t,self.clock_frame_ms/1000)
+        while ended or t>=c.end-.002:
+            i=self.preview_index+1
+            if i>=len(self.clips):
+                self.eof_pending=False;self.draw_head(self.duration());self.pause();return
+            nxt=self.clips[i]
+            if not ended and nxt.path==c.path and abs(nxt.start-c.end)<=.001:
+                # Adjacent slices of the same recording require no decoder
+                # reset, seek, audio restart, or FFmpeg process.
+                self.preview_index=i;c=nxt
+                continue
+            self.eof_pending=False
+            self.draw_head(self.offset(i));self.load_preview(i,nxt.start);return
+        if t>=c.start-.05:
+            # Smooth only the ruler; audio/video remain Qt-clocked. Limit
+            # prediction to one short position interval and stop on stalls.
+            visual=t
+            if status in (QMediaPlayer.MediaStatus.LoadedMedia,QMediaPlayer.MediaStatus.BufferedMedia) and now-self.clock_at<.1:
+                visual=max(visual,(self.clock_ms+min(80,(now-self.clock_at)*1000))/1000)
+            self.draw_head(self.offset(self.preview_index)+max(0,min(c.length,visual-c.start)))
     def preview_error(self,err,message):
         if err!=QMediaPlayer.Error.NoError:self.pause();self.status.setText('Playback error. Paused FFmpeg preview and export remain available: '+message)
     def toggle(self):
         if self.playing:self.pause();return
         if not self.clips:return
-        if self.head>=self.duration()-.001:self.seek(0)
+        start=0. if self.head>=self.duration()-.001 else self.head
         self.end_scrub();self.first_frame_timer.stop();self.finish_prime();self.still_decoder.clear();self.playing=True;self.play.setText('❚❚ Pause')
         if self.scrub_cache:self.scrub_cache.idle()
-        self.preview.setCurrentWidget(self.still if self.safe_preview or self.crop!=FULL_CROP or self.crop_button.isChecked() else self.video);self.seek(self.head)
+        self.preview.setCurrentWidget(self.still if self.safe_preview else self.playback_surface)
+        self.seek(start);self.playback_timer.start()
     def pause(self):
-        was_playing=self.playing;self.playing=False;self.player.pause();self.play.setText('▶ Play')
+        was_playing=self.playing
+        if was_playing and self.pending is None and 0<=self.preview_index<len(self.clips):
+            c=self.clips[self.preview_index]
+            pos=self.player.position()/1000
+            if c.start-.05<=pos<=c.end+.05 and self.head<self.duration():
+                self.draw_head(self.offset(self.preview_index)+max(0,min(c.length,pos-c.start)))
+        self.playing=False;self.playback_timer.stop();self.eof_pending=False;self.player.pause();self.play.setText('▶ Play')
         if was_playing:
             i,pos=self.locate(self.head)
             if i>=0:self.request_still(i,pos)
@@ -723,7 +825,7 @@ class Editor(QMainWindow):
         if self.proc:
             if QMessageBox.question(self,'Render running','Cancel the current render and exit?')!=QMessageBox.StandardButton.Yes:e.ignore();return
             self.cancel_export();self.proc.waitForFinished(3000) if self.proc else None
-        self.end_scrub()
+        self.playback_timer.stop();self.playing=False;self.player.stop();self.end_scrub()
         if self.scrub_cache:self.scrub_cache.close()
         self.still_decoder.clear()
         if self.still_decoder.proc:self.still_decoder.proc.waitForFinished(1000)
