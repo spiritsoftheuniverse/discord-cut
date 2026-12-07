@@ -7,6 +7,8 @@ import math
 import os
 import shutil
 import subprocess
+import sys
+import re
 from functools import lru_cache
 
 
@@ -40,7 +42,8 @@ class Clip:
 
 def tool(name: str) -> str:
     override = os.environ.get(name.upper())
-    local = Path(__file__).resolve().parent / 'bin' / (name + ('.exe' if os.name == 'nt' else ''))
+    root = Path(sys.executable).resolve().parent if getattr(sys, 'frozen', False) else Path(__file__).resolve().parent
+    local = root / 'bin' / (name + ('.exe' if os.name == 'nt' else ''))
     found = override or (str(local) if local.is_file() else shutil.which(name))
     if not found:
         raise RuntimeError(f'{name} not found. Install FFmpeg or place its executables in bin/.')
@@ -82,6 +85,60 @@ def _probe_cached(path: str, size: int, mtime: int) -> Clip:
                      int(video.get('tags', {}).get('rotate', 0))))
 
 
+# Keep the MP4/H.264 contract across supported vendors. Presence in
+# -encoders alone does not establish that a device/driver is usable.
+ENCODERS = {
+    'h264_nvenc': 'NVIDIA NVENC',
+    'h264_amf': 'AMD AMF',
+    'h264_qsv': 'Intel Quick Sync',
+    'libx264': 'CPU (x264)',
+}
+
+def encoder_options(encoder, preset='p4'):
+    if encoder == 'h264_nvenc':
+        return ['-preset', preset, '-tune', 'hq', '-rc', 'cbr', '-multipass', 'disabled']
+    if encoder == 'h264_amf':
+        return ['-quality', 'balanced', '-rc', 'cbr']
+    if encoder == 'h264_qsv':
+        # Equal bitrate and maxrate select QSV CBR, not ICQ.
+        return ['-preset', 'medium']
+    if encoder == 'libx264':
+        return ['-preset', 'veryfast', '-x264-params', 'nal-hrd=cbr:force-cfr=1']
+    raise ValueError('Unsupported H.264 encoder')
+
+def rate_options(bitrate):
+    return ['-b:v', f'{bitrate}k', '-minrate', f'{bitrate}k',
+            '-maxrate', f'{bitrate}k', '-bufsize', f'{bitrate*2}k']
+
+def detect_encoders(exe=None):
+    exe = exe or tool('ffmpeg')
+    flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    listed = subprocess.run([exe, '-hide_banner', '-encoders'], capture_output=True,
+                            text=True, encoding='utf-8', errors='replace', timeout=15, creationflags=flags)
+    if listed.returncode:
+        raise RuntimeError(listed.stderr.strip() or 'Cannot list FFmpeg encoders')
+    names = set(re.findall(r'^\s*V[A-Z.]{5}\s+(\S+)', listed.stdout, re.M))
+    available, failures = [], {}
+    for name in ENCODERS:
+        if name not in names:
+            failures[name] = 'Not included in this FFmpeg build'
+            continue
+        try:
+            result = subprocess.run([exe, '-hide_banner', '-nostdin', '-v', 'error',
+                '-f', 'lavfi', '-i', 'color=size=320x240:rate=30', '-frames:v', '4',
+                '-pix_fmt', 'yuv420p', '-c:v', name, *encoder_options(name),
+                *rate_options(1000), '-an', '-f', 'null', '-'],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=10, creationflags=flags)
+            if result.returncode == 0:
+                available.append(name)
+            else:
+                failures[name] = result.stderr.strip()[-500:] or 'Device test failed'
+        except (OSError, subprocess.TimeoutExpired) as error:
+            failures[name] = str(error)
+    return available, failures
+
+
 @dataclass(frozen=True)
 class ExportSettings:
     width: int = 1280
@@ -97,7 +154,7 @@ class ExportSettings:
             raise ValueError('Resolution must use even dimensions from 16 to 8192.')
         if not (1 <= self.fps <= 120 and 100 <= self.bitrate <= 100000 and 32 <= self.audio <= 512):
             raise ValueError('Invalid frame rate or bitrate.')
-        if self.encoder not in ('h264_nvenc', 'libx264') or self.preset not in ('p1','p2','p3','p4','p5','p6','p7'):
+        if self.encoder not in ENCODERS or self.preset not in ('p1','p2','p3','p4','p5','p6','p7'):
             raise ValueError('Invalid encoder/preset.')
 
 
@@ -169,11 +226,8 @@ def build_export(clips: list[Clip], s: ExportSettings, output: str, *, direct_gp
         filters.append(''.join(links) + f'concat=n={len(clips)}:v=1:a=1[v][a]')
     args += ['-filter_complex_threads', '2', '-filter_complex', ';'.join(filters), '-map', '[v0]' if len(clips)==1 else '[v]', '-map', '[a0]' if len(clips)==1 else '[a]',
              '-c:v', s.encoder]
-    if s.encoder == 'h264_nvenc':
-        args += ['-preset', s.preset, '-tune', 'hq', '-rc', 'cbr', '-multipass', 'disabled']
-    else:
-        args += ['-preset', 'veryfast', '-x264-params', 'nal-hrd=cbr:force-cfr=1']
-    args += ['-b:v', f'{s.bitrate}k', '-minrate', f'{s.bitrate}k', '-maxrate', f'{s.bitrate}k', '-bufsize', f'{s.bitrate*2}k',
+    args += encoder_options(s.encoder, s.preset)
+    args += [*rate_options(s.bitrate),
              *([] if direct_gpu else ['-pix_fmt', 'yuv420p']), '-c:a', 'aac', '-b:a', f'{s.audio}k', '-ar', '48000', '-ac', '2',
              '-movflags', '+faststart', '-f', 'mp4', str(target)]
     return args
